@@ -75,6 +75,27 @@ func WithMaxConcurrentRuns(n int) SchedulerOption {
 	}
 }
 
+// WithMaxConsecutiveFailures sets how many runs of a task may fail in a row before the scheduler suspends
+// it (default 10). A run that returns an error, panics or is cancelled is a failure; a successful run
+// resets the count and a run skipped for drift neither counts nor resets it. A suspended task stays
+// registered but is not scheduled again, not even after Stop and Start, until it is registered again under
+// the same ID, which resumes it from its last successful window (see WithSuspendCallback). Zero disables
+// suspension and a negative value is treated as zero.
+func WithMaxConsecutiveFailures(n int) SchedulerOption {
+	return func(o *internalScheduler) {
+		o.maxConsecutiveFailures = n
+	}
+}
+
+// WithSuspendCallback sets a callback called once when a task is suspended after too many consecutive
+// failures (see WithMaxConsecutiveFailures), with the task ID, the trigger metadata of the run that failed
+// last and its error. It runs asynchronously, never blocks scheduling, and Stop waits for it.
+func WithSuspendCallback(f SuspendCallback) SchedulerOption {
+	return func(o *internalScheduler) {
+		o.onSuspend = f
+	}
+}
+
 // WithStateStore sets the store that saves task progress and receives run records (default: an in-memory
 // store, see NewMemoryStateStore). A task's state is loaded when it is first scheduled, and saved after
 // every run and skip. Store calls happen on the scheduler's main loop, bounded by the schedule timeout:
@@ -88,6 +109,8 @@ func WithStateStore(store StateStore) SchedulerOption {
 }
 
 type (
+	// SuspendCallback is called when a task is suspended; see WithSuspendCallback.
+	SuspendCallback func(ctx context.Context, taskID string, meta TriggerMetadata, err error)
 	SuccessCallback func(ctx context.Context)
 	ErrorCallback   func(ctx context.Context, err error)
 	// SkipCallback is called when a run is skipped for drift. meta describes the skipped run: its trigger
@@ -310,6 +333,9 @@ type internalScheduler struct {
 	stateStore      StateStore
 	// maxConcurrentRuns is the slot limit; 0 means unlimited.
 	maxConcurrentRuns int
+	// maxConsecutiveFailures is the suspension limit; 0 means tasks are never suspended.
+	maxConsecutiveFailures int
+	onSuspend              SuspendCallback
 
 	// owned, queue, running and seq belong to the main loop. owned holds the units whose timers the loop
 	// owns, by task ID; queue holds the runs that are due and wait for a slot; running counts occupied
@@ -352,6 +378,9 @@ type TaskInfo struct {
 	Queued bool
 	// Priority is the task's priority (see WithPriority).
 	Priority int
+	// Suspended reports that the task was suspended after too many consecutive failures and is not
+	// scheduled until it is registered again (see WithMaxConsecutiveFailures).
+	Suspended bool
 }
 
 // publish builds an immutable snapshot of the unit's state and makes it visible to inspectors.
@@ -370,6 +399,7 @@ func (su *schedulingUnit) publish() {
 		Running:         su.running,
 		Queued:          su.queued,
 		Priority:        su.options.Priority,
+		Suspended:       su.suspended,
 	}
 	if m.LastRunTime != nil {
 		info.LastRunTime = *m.LastRunTime
@@ -416,6 +446,10 @@ type schedulingUnit struct {
 	timer *time.Timer
 
 	backfilling bool
+	// consecutiveFailures counts failed runs since the last success; suspended is set when it reaches the
+	// scheduler's limit. Both are owned by the main loop.
+	consecutiveFailures int
+	suspended           bool
 	// restored is true once the unit's saved state has been loaded (or there was none).
 	restored bool
 	// retryPending makes the next timer of a backfilling unit fire after backfillRetryDelay.
@@ -449,6 +483,8 @@ func New(opts ...SchedulerOption) Scheduler {
 		scheduleTimeout: time.Minute,
 		queueSize:       100,
 		stateStore:      NewMemoryStateStore(),
+
+		maxConsecutiveFailures: 10,
 	}
 	scheduler.state.Store(stateIdle) // Initialize state
 
@@ -459,6 +495,7 @@ func New(opts ...SchedulerOption) Scheduler {
 	// Channels are created after the options so that their buffer size can be configured.
 	scheduler.queueSize = max(scheduler.queueSize, 1)
 	scheduler.maxConcurrentRuns = max(scheduler.maxConcurrentRuns, 0)
+	scheduler.maxConsecutiveFailures = max(scheduler.maxConsecutiveFailures, 0)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
@@ -550,6 +587,11 @@ func (s *internalScheduler) scheduleTask(su *schedulingUnit) {
 func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	if s.state.Load() != stateRunning {
 		s.logger.Trace().Str("task", su.ID()).Msg("Scheduler not running, skipping task scheduling")
+		return
+	}
+
+	if su.suspended {
+		s.logger.Trace().Str("task", su.ID()).Msg("Task is suspended, not scheduling")
 		return
 	}
 
@@ -840,6 +882,27 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 }
 
 // handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
+// suspend stops scheduling a unit that failed too often and reports it to the suspend callback.
+func (s *internalScheduler) suspend(su *schedulingUnit, err error) {
+	s.logger.Error().Err(err).Str("task", su.ID()).Int("failures", su.consecutiveFailures).Msg("Task suspended after too many consecutive failures; register it again to resume")
+	su.suspended = true
+	su.nextRun = time.Time{}
+	su.publish()
+
+	if s.onSuspend == nil {
+		return
+	}
+	f := s.onSuspend
+	meta := *su.meta
+	ctx, cancel := context.WithCancel(s.currentCtx())
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		f(ctx, su.ID(), meta, err)
+	}()
+}
+
 // restore loads the unit's saved state the first time it is scheduled. It reports false when the load
 // failed: the unit is then left unscheduled, like after a schedule error, and loads again at the next Start.
 func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) bool {
@@ -925,10 +988,12 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 	su.meta.LastRunTime = &now
 	su.meta.Count++
 	if r.err != nil {
+		su.consecutiveFailures++
 		su.meta.LastErroredRunTime = &now
 		su.meta.ErrorCount++
 		su.meta.LastError = r.err
 	} else {
+		su.consecutiveFailures = 0
 		// Only a successful run covers its window.
 		su.coveredUntil = su.meta.TriggerWindowEnd
 		su.hasRun = true
@@ -952,6 +1017,10 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 	s.record(su, run)
 	if r.err == nil {
 		s.scheduleTask(su)
+		return
+	}
+	if s.maxConsecutiveFailures > 0 && su.consecutiveFailures >= s.maxConsecutiveFailures {
+		s.suspend(su, r.err)
 		return
 	}
 	if su.backfilling {

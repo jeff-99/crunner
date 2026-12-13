@@ -57,3 +57,10 @@ func TestStateStoreOption(t *testing.T) {
 	assert.True(t, isMemory)
 	assert.NotNil(t, kept)
 }
+
+func TestMaxConsecutiveFailuresOption(t *testing.T) {
+	assert.Equal(t, 10, New().(*internalScheduler).maxConsecutiveFailures)
+	assert.Equal(t, 3, New(WithMaxConsecutiveFailures(3)).(*internalScheduler).maxConsecutiveFailures)
+	assert.Equal(t, 0, New(WithMaxConsecutiveFailures(0)).(*internalScheduler).maxConsecutiveFailures)
+	assert.Equal(t, 0, New(WithMaxConsecutiveFailures(-4)).(*internalScheduler).maxConsecutiveFailures)
+}
