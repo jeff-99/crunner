@@ -17,6 +17,9 @@ import (
 // maxBoost caps the fairness boost added to a task's priority.
 const maxBoost = 5
 
+// backfillRetryDelay is how long after a failed run a backfilling task retries the same window.
+const backfillRetryDelay = 500 * time.Millisecond
+
 const (
 	stateIdle int32 = iota
 	stateRunning
@@ -142,6 +145,9 @@ func WithNotBefore(t time.Time) SchedulingOption {
 	}
 }
 
+// WithBackfill (with WithNotBefore) makes the task run immediately for every window from NotBefore until
+// a window ends in the future. A backfill run that fails is retried for the same window 500 ms later, until
+// it succeeds, so a window that always fails keeps the backfill retrying on that window.
 func WithBackfill() SchedulingOption {
 	return func(so *SchedulingOptions) {
 		so.Backfill = true
@@ -220,10 +226,11 @@ type Scheduler interface {
 	Stop(ctx context.Context) error
 }
 
-// TriggerMetadata describes a run. Its trigger window [TriggerWindowStart, TriggerWindowEnd) is
-// contiguous with the task's previous window and lies on the schedule's grid. A window normally spans
-// one step of the schedule, but after a run was cancelled for drift it spans several steps, so do not
-// assume TriggerWindowEnd - TriggerWindowStart equals the interval.
+// TriggerMetadata describes a run. Its trigger window [TriggerWindowStart, TriggerWindowEnd) starts where
+// the task's last successful window ended and lies on the schedule's grid. A window normally spans one
+// step of the schedule, but after a run was skipped for drift or failed it spans several steps, so do not
+// assume TriggerWindowEnd - TriggerWindowStart equals the interval. A task that keeps failing receives an
+// ever larger window until a run succeeds; a backfilling task instead receives the same window again.
 type TriggerMetadata struct {
 	ExpectedTriggerTime time.Time
 	ActualTriggerTime   time.Time
@@ -388,6 +395,8 @@ type schedulingUnit struct {
 	timer *time.Timer
 
 	backfilling bool
+	// retryPending makes the next timer of a backfilling unit fire after backfillRetryDelay.
+	retryPending bool
 
 	// queued is true while the unit's due run waits in the ready queue and
 	// seq orders it among equals. consecutiveSkips counts runs skipped for drift since a run last started.
@@ -590,6 +599,13 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	} else if fireAfter < 0 {
 		s.logger.Error().Str("task", su.ID()).Time("expectedTriggerTime", expectedTriggerTime).Dur("fireAfter", fireAfter).Msg("Unexpected negative fireAfter duration. Setting to 0.")
 		fireAfter = 0
+	}
+
+	if su.retryPending {
+		su.retryPending = false
+		if su.backfilling {
+			fireAfter = backfillRetryDelay
+		}
 	}
 
 	s.logger.Debug().Str("task", su.ID()).Str("fireAfter", fireAfter.String()).Time("expectedTriggerTime", expectedTriggerTime).Time("now", now).Bool("backfilling", su.backfilling).Time("windowStart", triggerWindowStart).Time("windowEnd", triggerWindowEnd).Msg("Scheduling task timer")
@@ -799,15 +815,17 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 	su := r.unit
 	now := r.start
 
+	failedEnd := su.meta.TriggerWindowEnd
 	su.meta.LastRunTime = &now
 	su.meta.Count++
-	su.coveredUntil = su.meta.TriggerWindowEnd
-	su.hasRun = true
 	if r.err != nil {
 		su.meta.LastErroredRunTime = &now
 		su.meta.ErrorCount++
 		su.meta.LastError = r.err
 	} else {
+		// Only a successful run covers its window.
+		su.coveredUntil = su.meta.TriggerWindowEnd
+		su.hasRun = true
 		su.meta.LastSuccessfulRunTime = &now
 		su.meta.SuccessfulCount++
 		su.meta.LastError = nil
@@ -820,7 +838,18 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Run result for overwritten or removed task, not rescheduling")
 		return
 	}
-	s.scheduleTask(su)
+	if r.err == nil {
+		s.scheduleTask(su)
+		return
+	}
+	if su.backfilling {
+		// The same window is computed again; only the retry is delayed.
+		su.retryPending = true
+		s.scheduleTask(su)
+		return
+	}
+	// A caught-up task merges the failed window into its next one, like a drift skip without the callback.
+	s.scheduleWindow(su, &failedEnd)
 }
 
 func (s *internalScheduler) isRegistered(su *schedulingUnit) bool {
@@ -878,6 +907,17 @@ func (s *internalScheduler) mainLoop() {
 
 	// Units whose timers this loop owns, by task ID. Only the main loop touches
 	// unit timers; on exit it stops every one of them.
+	// Results and timer firings left in the channels by a previous Start belong to runs that were cut off
+	// or to timers that were stopped; their windows stay open and are scheduled again by this Start.
+	for drained := false; !drained; {
+		select {
+		case <-s.doneCh:
+		case <-s.tasksIn:
+		default:
+			drained = true
+		}
+	}
+
 	s.owned = make(map[string]*schedulingUnit)
 	s.queue = nil
 	s.running = 0
