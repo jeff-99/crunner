@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // maxBoost caps the fairness boost added to a task's priority.
@@ -345,6 +348,10 @@ type internalScheduler struct {
 	stateStore      StateStore
 	// maxConcurrentRuns is the slot limit; 0 means unlimited.
 	maxConcurrentRuns int
+	tracerProvider    trace.TracerProvider
+	meterProvider     metric.MeterProvider
+	loggerProvider    log.LoggerProvider
+	tel               *telemetry
 	// maxConsecutiveFailures is the suspension limit; 0 means tasks are never suspended.
 	maxConsecutiveFailures int
 	onSuspend              SuspendCallback
@@ -511,6 +518,7 @@ func New(opts ...SchedulerOption) Scheduler {
 	scheduler.queueSize = max(scheduler.queueSize, 1)
 	scheduler.maxConcurrentRuns = max(scheduler.maxConcurrentRuns, 0)
 	scheduler.maxConsecutiveFailures = max(scheduler.maxConsecutiveFailures, 0)
+	scheduler.tel = newTelemetry(scheduler.tracerProvider, scheduler.meterProvider, scheduler.loggerProvider)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
@@ -654,6 +662,7 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	}
 	if err != nil {
 		s.logger.Error().Err(err).Str("task", su.ID()).Time("windowStart", triggerWindowStart).Msg("Failed to get next run time from schedule")
+		s.tel.recordScheduleFailure(schedCtx, su.ID(), err)
 		su.nextRun = time.Time{}
 		su.publish()
 		return
@@ -759,6 +768,7 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 	// Describe the skipped run before scheduleWindow overwrites the unit's window with the merged one.
 	inv := s.newInvocation(su, now)
 	inv.seal()
+	s.tel.recordSkip(s.currentCtx(), inv)
 	if su.onSkip != nil {
 		f := *su.onSkip
 		ctx, cancel := context.WithCancel(s.currentCtx())
@@ -837,6 +847,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 	su.consecutiveSkips = 0
 	s.running++
 	inv := s.newInvocation(su, now)
+	ctx, span := s.tel.startRun(ctx, inv)
 	su.running = true
 	su.nextRun = time.Time{}
 	su.publish()
@@ -868,6 +879,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 		annotations := inv.seal()
 
 		finished := time.Now()
+		s.tel.endRun(ctx, span, inv, annotations, finished, err)
 
 		if err != nil {
 			logEvent := s.logger.Error().Err(err).Str("task", taskUnit.ID())
@@ -904,6 +916,7 @@ func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err err
 	su.suspended = true
 	su.nextRun = time.Time{}
 	su.publish()
+	s.tel.recordSuspension(s.currentCtx(), inv, su.consecutiveFailures, err)
 
 	if s.onSuspend == nil {
 		return
@@ -1083,6 +1096,7 @@ func (s *internalScheduler) emitTaskSummaries() {
 			}
 
 			logEvent.Msg("Task summary")
+			s.tel.recordSummary(s.currentCtx(), su.ID(), runsDelta, successDelta, errorDelta)
 		}
 
 		su.lastReportedCount = meta.Count
@@ -1223,6 +1237,8 @@ func (s *internalScheduler) Start(ctx context.Context) error {
 	// Published last: anyone who sees the running state also sees the context.
 	s.state.Store(stateRunning)
 
+	s.tel.observe(s)
+
 	//nolint:contextcheck
 	go s.mainLoop()
 
@@ -1288,6 +1304,7 @@ func (s *internalScheduler) beginStop() (<-chan struct{}, error) {
 	if r := s.run.Load(); r != nil {
 		r.cancel()
 	}
+	s.tel.stopObserving()
 
 	// mainLoop stops all timers on exit; once it is done nothing adds to wg any more.
 	<-s.loopDone

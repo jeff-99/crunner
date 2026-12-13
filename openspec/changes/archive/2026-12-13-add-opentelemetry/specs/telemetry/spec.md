@@ -44,7 +44,7 @@ All spans, metrics and log records SHALL be produced under one instrumentation s
 - **THEN** its instrumentation scope name is `github.com/jeff-99/crunner`
 
 ### Requirement: Each executed run has a span
-The scheduler SHALL start one internal span for every run it executes and end it when the task function returns. The span SHALL carry the task ID, the trigger window start and end, the expected trigger time, the drift, and the run count. The context passed to the task function and to its success and error callbacks SHALL carry that span.
+The scheduler SHALL start one internal span for every run it executes and end it when the task function returns. The span SHALL carry the task ID, the trigger window start and end, the expected trigger time, the drift, and the number of runs the task completed before this one. The context passed to the task function and to its success and error callbacks SHALL carry that span.
 
 #### Scenario: Successful run
 - **WHEN** a task run completes without error
@@ -70,6 +70,21 @@ The scheduler SHALL start one internal span for every run it executes and end it
 - **WHEN** a run is skipped for drift
 - **THEN** no span is created for it
 
+### Requirement: Tags and annotations on spans
+A run's span SHALL carry each of the task's tags as an attribute named `crunner.tag.<key>`, and each annotation the invocation made, including when it failed or panicked, as an attribute named `crunner.annotation.<key>`. Tags and annotations SHALL NOT be added to metrics.
+
+#### Scenario: Tags on the span
+- **WHEN** a task registered with tag `tenant_id=t1` runs
+- **THEN** its span has attribute `crunner.tag.tenant_id` with value `t1`
+
+#### Scenario: Annotations on the span
+- **WHEN** a task annotates its invocation with `export_id=x-123` and then fails
+- **THEN** its span has attribute `crunner.annotation.export_id` with value `x-123`
+
+#### Scenario: No tags on metrics
+- **WHEN** a task registered with tag `tenant_id=t1` runs
+- **THEN** none of crunner's metric data points has a `tenant_id` attribute
+
 ### Requirement: Run and skip metrics
 The scheduler SHALL record a counter of finished runs with the task ID and an outcome of `success` or `error`, a counter of runs skipped for drift with the task ID, a histogram of run duration in seconds, and a histogram of drift in seconds at the start of each executed run.
 
@@ -93,7 +108,7 @@ The scheduler SHALL expose observable gauges for the number of registered tasks,
 - **THEN** the gauges report 2 registered tasks, 1 running run and 1 queued run
 
 ### Requirement: Significant events are emitted as log records
-The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog output, for a failed or panicked run (severity error), a run skipped for drift (warn), a schedule that failed to compute its next run (error) and each periodic task summary (info). Records SHALL carry the task ID and, for run events, the run's trace context.
+The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog output, for a failed or panicked run (severity error), a run skipped for drift (warn), a task suspended after too many failures (error), a schedule that failed to compute its next run (error) and each periodic task summary (info). Records SHALL carry the task ID and, for run events, the run's trace context.
 
 #### Scenario: Failed run log
 - **WHEN** a task run returns an error
@@ -102,6 +117,10 @@ The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog
 #### Scenario: Skip log
 - **WHEN** a run is skipped for drift
 - **THEN** a warn-severity record is emitted with the task ID, the window and the drift
+
+#### Scenario: Suspension log
+- **WHEN** a task is suspended after too many consecutive failures
+- **THEN** an error-severity record is emitted with the task ID, the consecutive failure count and the last error
 
 #### Scenario: zerolog unchanged
 - **WHEN** a logger provider is supplied

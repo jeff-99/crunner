@@ -6,6 +6,9 @@ import (
 	"sync"
 	"time"
 
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+
 	s "github.com/jeff-99/crunner"
 )
 
@@ -74,4 +77,24 @@ func ExampleWithStateStore() {
 	// first: window 1
 	// first: window 2
 	// second: window 3
+}
+
+// A host that already runs an OpenTelemetry pipeline hands its providers to the scheduler. crunner only uses
+// the OpenTelemetry API: it emits a span per run (the task receives its context), metrics for runs, skips,
+// duration, drift and queue state, and log records for significant events, and it never shuts down or
+// flushes the providers. Without options it uses the global providers. The task ID is a metric attribute,
+// so hosts that register unbounded numbers of tasks should drop it with a metric view.
+func ExampleWithTracerProvider() {
+	scheduler := s.New(
+		s.WithTracerProvider(tracenoop.NewTracerProvider()),
+		s.WithMeterProvider(metricnoop.NewMeterProvider()),
+	)
+	_ = scheduler.Start(context.Background())
+	_ = scheduler.RegisterTask(s.SimpleTask(func(ctx context.Context) error { return nil }),
+		s.WithIntervalSchedule(time.Minute), s.WithID("report"))
+	_ = scheduler.Stop(context.Background())
+	fmt.Println("telemetry configured")
+
+	// Output:
+	// telemetry configured
 }

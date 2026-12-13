@@ -1,0 +1,133 @@
+# telemetry Specification
+
+## Purpose
+Lets applications that embed crunner observe it through OpenTelemetry traces, metrics and logs by handing it their existing providers, without crunner owning any OpenTelemetry SDK setup.
+
+## Requirements
+
+### Requirement: Providers are supplied by the host
+The scheduler SHALL accept a tracer provider, a meter provider and a logger provider as scheduler options. For each signal without an explicit option, it SHALL use the corresponding OpenTelemetry global provider.
+
+#### Scenario: Explicit providers are used
+- **WHEN** a scheduler is created with a tracer, meter and logger provider and a task runs
+- **THEN** the span, metrics and log records for that run are delivered to those providers and not to the global ones
+
+#### Scenario: Global providers are the default
+- **WHEN** a scheduler is created without provider options and the application has installed global providers
+- **THEN** crunner's telemetry is delivered to the global providers
+
+#### Scenario: Global provider installed after creation
+- **WHEN** a scheduler is created before the application installs its global tracer provider, and a task runs afterwards
+- **THEN** the run's span is delivered to the newly installed provider
+
+#### Scenario: Nothing configured
+- **WHEN** no provider option is given and no global provider is installed
+- **THEN** the scheduler behaves exactly as without telemetry and no error is returned
+
+#### Scenario: Signals are independent
+- **WHEN** only a meter provider is given
+- **THEN** metrics go to it, and traces and logs use the global providers
+
+### Requirement: crunner does not own the OpenTelemetry pipeline
+The scheduler SHALL NOT set global providers, propagators or resources, SHALL NOT create exporters, and SHALL NOT shut down or flush a provider, including on Stop.
+
+#### Scenario: Stop leaves providers usable
+- **WHEN** the scheduler is stopped
+- **THEN** the supplied providers are neither shut down nor flushed, and no global provider has been changed by crunner
+
+### Requirement: Instrumentation identity
+All spans, metrics and log records SHALL be produced under one instrumentation scope named after the crunner module, and every attribute and metric name SHALL start with `crunner.`.
+
+#### Scenario: Scope name
+- **WHEN** telemetry is collected from a run
+- **THEN** its instrumentation scope name is `github.com/jeff-99/crunner`
+
+### Requirement: Each executed run has a span
+The scheduler SHALL start one internal span for every run it executes and end it when the task function returns. The span SHALL carry the task ID, the trigger window start and end, the expected trigger time, the drift, and the number of runs the task completed before this one. The context passed to the task function and to its success and error callbacks SHALL carry that span.
+
+#### Scenario: Successful run
+- **WHEN** a task run completes without error
+- **THEN** one span has been ended for it, with status unset, the task ID, window start, window end, expected trigger time and drift as attributes
+
+#### Scenario: Task spans nest under the run span
+- **WHEN** a task starts its own span from the context it received
+- **THEN** that span's parent is the run's span
+
+#### Scenario: Parent context
+- **WHEN** a run starts
+- **THEN** its span is a new root span, unless the context given to Start already carries a span, in which case it is a child of that span
+
+#### Scenario: Failed run
+- **WHEN** a task returns an error
+- **THEN** the run's span records that error and has status error
+
+#### Scenario: Panicked run
+- **WHEN** a task panics
+- **THEN** the run's span records the panic as an error and has status error, and the run is reported as a failure as before
+
+#### Scenario: Skipped and queued runs
+- **WHEN** a run is skipped for drift
+- **THEN** no span is created for it
+
+### Requirement: Tags and annotations on spans
+A run's span SHALL carry each of the task's tags as an attribute named `crunner.tag.<key>`, and each annotation the invocation made, including when it failed or panicked, as an attribute named `crunner.annotation.<key>`. Tags and annotations SHALL NOT be added to metrics.
+
+#### Scenario: Tags on the span
+- **WHEN** a task registered with tag `tenant_id=t1` runs
+- **THEN** its span has attribute `crunner.tag.tenant_id` with value `t1`
+
+#### Scenario: Annotations on the span
+- **WHEN** a task annotates its invocation with `export_id=x-123` and then fails
+- **THEN** its span has attribute `crunner.annotation.export_id` with value `x-123`
+
+#### Scenario: No tags on metrics
+- **WHEN** a task registered with tag `tenant_id=t1` runs
+- **THEN** none of crunner's metric data points has a `tenant_id` attribute
+
+### Requirement: Run and skip metrics
+The scheduler SHALL record a counter of finished runs with the task ID and an outcome of `success` or `error`, a counter of runs skipped for drift with the task ID, a histogram of run duration in seconds, and a histogram of drift in seconds at the start of each executed run.
+
+#### Scenario: Run counters
+- **WHEN** one run succeeds and one run fails for the same task
+- **THEN** the run counter has a value of 1 for outcome `success` and 1 for outcome `error`, both with that task ID
+
+#### Scenario: Skip counter
+- **WHEN** a run is skipped for drift
+- **THEN** the skip counter for that task increases by 1 and the run counter does not change
+
+#### Scenario: Duration and drift
+- **WHEN** a run starts 2s after its expected trigger time and the task takes 5s
+- **THEN** the drift histogram records 2 and the duration histogram records 5
+
+### Requirement: Scheduler state gauges
+The scheduler SHALL expose observable gauges for the number of registered tasks, the number of runs executing and the number of runs waiting for a free slot, read at collection time.
+
+#### Scenario: Gauges reflect current state
+- **WHEN** two tasks are registered, one run is executing and one is queued, and metrics are collected
+- **THEN** the gauges report 2 registered tasks, 1 running run and 1 queued run
+
+### Requirement: Significant events are emitted as log records
+The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog output, for a failed or panicked run (severity error), a run skipped for drift (warn), a task suspended after too many failures (error), a schedule that failed to compute its next run (error) and each periodic task summary (info). Records SHALL carry the task ID and, for run events, the run's trace context.
+
+#### Scenario: Failed run log
+- **WHEN** a task run returns an error
+- **THEN** an error-severity record is emitted with the task ID and the error message, correlated with the run's span
+
+#### Scenario: Skip log
+- **WHEN** a run is skipped for drift
+- **THEN** a warn-severity record is emitted with the task ID, the window and the drift
+
+#### Scenario: Suspension log
+- **WHEN** a task is suspended after too many consecutive failures
+- **THEN** an error-severity record is emitted with the task ID, the consecutive failure count and the last error
+
+#### Scenario: zerolog unchanged
+- **WHEN** a logger provider is supplied
+- **THEN** the zerolog logger set with WithLogger still receives the same lines as without it
+
+### Requirement: Telemetry does not affect scheduling
+Telemetry SHALL NOT change when runs start, their windows, drift decisions, callbacks or lifecycle behaviour, and a failing or slow provider SHALL NOT make a run fail.
+
+#### Scenario: Identical behaviour
+- **WHEN** the same schedule is run with and without providers configured
+- **THEN** the sequence of runs, windows and skips is identical
