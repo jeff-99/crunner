@@ -2182,3 +2182,23 @@ func TestStartStopRegisterRemoveAreRaceFree(t *testing.T) {
 	wg.Wait()
 	assert.NoError(t, scheduler.Stop(context.Background()))
 }
+
+func TestTaskInfoPriority(t *testing.T) {
+	t.Parallel()
+	scheduler := s.New()
+	noop := s.SimpleTask(func(ctx context.Context) error { return nil })
+
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("default")))
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("neg"), s.WithPriority(-5)))
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("rep"), s.WithPriority(1)))
+
+	info, _ := scheduler.Task("default")
+	assert.Equal(t, 0, info.Priority)
+	assert.False(t, info.Queued)
+	info, _ = scheduler.Task("neg")
+	assert.Equal(t, -5, info.Priority)
+
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("rep"), s.WithPriority(7)))
+	info, _ = scheduler.Task("rep")
+	assert.Equal(t, 7, info.Priority)
+}

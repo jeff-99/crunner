@@ -31,3 +31,17 @@ func TestSchedulerOptionsAndQueueClamp(t *testing.T) {
 		assert.Equal(t, 1, cap(s.doneCh))
 	}
 }
+
+func TestMaxConcurrentRunsOption(t *testing.T) {
+	assert.Equal(t, 0, New().(*internalScheduler).maxConcurrentRuns)
+	assert.Equal(t, 3, New(WithMaxConcurrentRuns(3)).(*internalScheduler).maxConcurrentRuns)
+	assert.Equal(t, 0, New(WithMaxConcurrentRuns(-2)).(*internalScheduler).maxConcurrentRuns)
+}
+
+func TestPriorityOption(t *testing.T) {
+	assert.Equal(t, 0, WithDefaultOptions().Priority)
+
+	opts := WithDefaultOptions()
+	WithPriority(-5)(&opts)
+	assert.Equal(t, -5, opts.Priority)
+}

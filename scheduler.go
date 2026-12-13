@@ -14,6 +14,9 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// maxBoost caps the fairness boost added to a task's priority.
+const maxBoost = 5
+
 const (
 	stateIdle int32 = iota
 	stateRunning
@@ -58,6 +61,17 @@ func WithQueueSize(n int) SchedulerOption {
 	}
 }
 
+// WithMaxConcurrentRuns limits how many task runs execute at the same time across the whole scheduler.
+// Runs that are due while every slot is taken wait in a ready queue and start, highest-ranked first (see
+// WithPriority), as slots become free; time spent waiting counts as drift. A run holds its slot until
+// its success or error callback has returned. Skip and removed callbacks never hold a slot. A value <= 0
+// (the default) means no limit.
+func WithMaxConcurrentRuns(n int) SchedulerOption {
+	return func(o *internalScheduler) {
+		o.maxConcurrentRuns = n
+	}
+}
+
 type (
 	SuccessCallback func(ctx context.Context)
 	ErrorCallback   func(ctx context.Context, err error)
@@ -82,6 +96,9 @@ type SchedulingOptions struct {
 
 	// Timeout overrides the scheduler's task timeout for this task; nil inherits it.
 	Timeout *time.Duration
+
+	// Priority ranks this task's runs while they wait for a free slot (default 0, higher runs first).
+	Priority int
 }
 
 type SchedulingOption func(*SchedulingOptions)
@@ -154,6 +171,18 @@ func WithErrorCallback(f ErrorCallback) SchedulingOption {
 func WithTimeout(d time.Duration) SchedulingOption {
 	return func(o *SchedulingOptions) {
 		o.Timeout = &d
+	}
+}
+
+// WithPriority sets the priority of this task's runs when they wait for a free slot because the scheduler
+// was created with WithMaxConcurrentRuns (default 0, higher starts first, negative values are allowed).
+// To keep low-priority tasks from starving, each consecutive run skipped for drift raises the task's
+// effective priority by 1, up to +5, until one of its runs starts. A task whose priority is more than 5
+// below that of a task that is always due can therefore still be starved, and so can a backfilling task,
+// which is never skipped and so gets no boost. Priority has no effect while slots are free.
+func WithPriority(p int) SchedulingOption {
+	return func(o *SchedulingOptions) {
+		o.Priority = p
 	}
 }
 
@@ -252,6 +281,16 @@ type internalScheduler struct {
 	taskTimeout     time.Duration
 	scheduleTimeout time.Duration
 	queueSize       int
+	// maxConcurrentRuns is the slot limit; 0 means unlimited.
+	maxConcurrentRuns int
+
+	// owned, queue, running and seq belong to the main loop. owned holds the units whose timers the loop
+	// owns, by task ID; queue holds the runs that are due and wait for a slot; running counts occupied
+	// slots; seq orders queue entries.
+	owned   map[string]*schedulingUnit
+	queue   []*schedulingUnit
+	running int
+	seq     uint64
 
 	state atomic.Int32
 }
@@ -281,6 +320,11 @@ type TaskInfo struct {
 
 	// Running reports whether a run is currently executing.
 	Running bool
+	// Queued reports whether a run is due and waiting for a free slot (see WithMaxConcurrentRuns).
+	// While it is true, NextRunTime is that run's expected trigger time.
+	Queued bool
+	// Priority is the task's priority (see WithPriority).
+	Priority int
 }
 
 // publish builds an immutable snapshot of the unit's state and makes it visible to inspectors.
@@ -297,6 +341,8 @@ func (su *schedulingUnit) publish() {
 		ErrorCount:      m.ErrorCount,
 		LastError:       m.LastError,
 		Running:         su.running,
+		Queued:          su.queued,
+		Priority:        su.options.Priority,
 	}
 	if m.LastRunTime != nil {
 		info.LastRunTime = *m.LastRunTime
@@ -343,6 +389,13 @@ type schedulingUnit struct {
 
 	backfilling bool
 
+	// queued is true while the unit's due run waits in the ready queue and
+	// seq orders it among equals. consecutiveSkips counts runs skipped for drift since a run last started.
+	// All are owned by the main loop.
+	queued           bool
+	seq              uint64
+	consecutiveSkips int
+
 	onError   *ErrorCallback
 	onSuccess *SuccessCallback
 	onSkip    *SkipCallback
@@ -372,6 +425,7 @@ func New(opts ...SchedulerOption) Scheduler {
 
 	// Channels are created after the options so that their buffer size can be configured.
 	scheduler.queueSize = max(scheduler.queueSize, 1)
+	scheduler.maxConcurrentRuns = max(scheduler.maxConcurrentRuns, 0)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
@@ -565,39 +619,121 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	su.publish()
 }
 
+// processTask handles a fired timer: a run that is already too late is skipped, any other run joins the
+// ready queue and starts as soon as a slot is free.
 func (s *internalScheduler) processTask(su *schedulingUnit) {
-	schedCtx := s.currentCtx()
-	ctx, cancel := context.WithCancel(schedCtx)
-	// defer cancel() // this cancels to early as the task has a derived context in a goroutine
-
 	s.logger.Trace().Str("task", su.ID()).Time("windowStart", su.meta.TriggerWindowStart).Time("windowEnd", su.meta.TriggerWindowEnd).Msg("Processing task")
+	if su.queued {
+		return
+	}
 	now := time.Now()
-
-	drift := now.Sub(su.meta.ExpectedTriggerTime)
-	mayExecute := drift <= su.options.MaxDrift
-
-	if !mayExecute {
-		s.logger.Warn().Str("task", su.ID()).Time("expectedTriggerTime", su.meta.ExpectedTriggerTime).Time("actualTime", now).Dur("drift", drift).Dur("maxDrift", su.options.MaxDrift).Time("windowStart", su.meta.TriggerWindowStart).Time("windowEnd", su.meta.TriggerWindowEnd).Msg("Task run skipped due to excessive drift; its window is merged into the next run")
-
-		// Copy the skipped run's metadata before scheduleWindow overwrites it with the merged window.
-		skippedMeta := *su.meta
-		skippedMeta.ActualTriggerTime = now
-		if su.onSkip != nil {
-			f := *su.onSkip
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				defer cancel()
-				f(ctx, skippedMeta)
-			}()
-		} else {
-			cancel()
-		}
-		skippedEnd := su.meta.TriggerWindowEnd
-		s.scheduleWindow(su, &skippedEnd)
+	if s.tooLate(su, now) {
+		s.skipRun(su, now)
 		return
 	}
 
+	s.seq++
+	su.seq = s.seq
+	su.queued = true
+	su.nextRun = su.meta.ExpectedTriggerTime
+	su.publish()
+	s.queue = append(s.queue, su)
+	s.dispatch()
+}
+
+// tooLate reports whether the unit's due run has drifted beyond its maximum drift. Backfilling runs are
+// never too late.
+func (s *internalScheduler) tooLate(su *schedulingUnit, now time.Time) bool {
+	return !su.backfilling && now.Sub(su.meta.ExpectedTriggerTime) > su.options.MaxDrift
+}
+
+// skipRun skips the unit's due run for drift: it is not executed, the skip callback is invoked
+// asynchronously and the run's window is merged into the next one.
+func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
+	drift := now.Sub(su.meta.ExpectedTriggerTime)
+	s.logger.Warn().Str("task", su.ID()).Time("expectedTriggerTime", su.meta.ExpectedTriggerTime).Time("actualTime", now).Dur("drift", drift).Dur("maxDrift", su.options.MaxDrift).Time("windowStart", su.meta.TriggerWindowStart).Time("windowEnd", su.meta.TriggerWindowEnd).Msg("Task run skipped due to excessive drift; its window is merged into the next run")
+
+	su.consecutiveSkips++
+
+	// Copy the skipped run's metadata before scheduleWindow overwrites it with the merged window.
+	skippedMeta := *su.meta
+	skippedMeta.ActualTriggerTime = now
+	if su.onSkip != nil {
+		f := *su.onSkip
+		ctx, cancel := context.WithCancel(s.currentCtx())
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer cancel()
+			f(ctx, skippedMeta)
+		}()
+	}
+	skippedEnd := su.meta.TriggerWindowEnd
+	s.scheduleWindow(su, &skippedEnd)
+}
+
+// effectivePriority is the unit's priority plus its fairness boost, capped at maxBoost.
+func (su *schedulingUnit) effectivePriority() int {
+	return su.options.Priority + min(su.consecutiveSkips, maxBoost)
+}
+
+// ranksBefore reports whether a's queued run should start before b's.
+func ranksBefore(a, b *schedulingUnit) bool {
+	if pa, pb := a.effectivePriority(), b.effectivePriority(); pa != pb {
+		return pa > pb
+	}
+	da := a.meta.ExpectedTriggerTime.Add(a.options.MaxDrift)
+	db := b.meta.ExpectedTriggerTime.Add(b.options.MaxDrift)
+	if !da.Equal(db) {
+		return da.Before(db)
+	}
+	return a.seq < b.seq
+}
+
+// dispatch starts queued runs, best ranked first, while slots are free.
+func (s *internalScheduler) dispatch() {
+	for len(s.queue) > 0 && (s.maxConcurrentRuns == 0 || s.running < s.maxConcurrentRuns) {
+		now := time.Now()
+		best := 0
+		for i := 1; i < len(s.queue); i++ {
+			if ranksBefore(s.queue[i], s.queue[best]) {
+				best = i
+			}
+		}
+		su := s.queue[best]
+		s.queue = append(s.queue[:best], s.queue[best+1:]...)
+		su.queued = false
+
+		if !s.isRegistered(su) {
+			s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Queued run of overwritten or removed task dropped")
+			s.release(su)
+			continue
+		}
+		if s.tooLate(su, now) {
+			s.skipRun(su, now)
+			continue
+		}
+		s.startRun(su, now)
+	}
+}
+
+// release stops the timer of a unit the main loop owns and forgets it.
+func (s *internalScheduler) release(u *schedulingUnit) {
+	if u.timer != nil {
+		u.timer.Stop()
+	}
+	if s.owned[u.ID()] == u {
+		delete(s.owned, u.ID())
+	}
+}
+
+// startRun executes the unit's due run in its own goroutine and occupies a slot until its result is handled.
+func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
+	schedCtx := s.currentCtx()
+	ctx, cancel := context.WithCancel(schedCtx)
+
+	su.consecutiveSkips = 0
+	s.running++
 	su.meta.ActualTriggerTime = now
 	metaCopy := *su.meta
 	su.running = true
@@ -742,27 +878,27 @@ func (s *internalScheduler) mainLoop() {
 
 	// Units whose timers this loop owns, by task ID. Only the main loop touches
 	// unit timers; on exit it stops every one of them.
-	owned := make(map[string]*schedulingUnit)
+	s.owned = make(map[string]*schedulingUnit)
+	s.queue = nil
+	s.running = 0
+	s.seq = 0
+	owned := s.owned
 	defer func() {
 		for _, u := range owned {
 			if u.timer != nil {
 				u.timer.Stop()
 			}
 			// Timers are stopped and results of runs still in flight are no longer processed.
+			// Queued runs are dropped: they are neither executed nor reported.
 			u.nextRun = time.Time{}
 			u.running = false
+			u.queued = false
 			u.publish()
 		}
+		s.queue = nil
 		close(s.loopDone)
 	}()
-	release := func(u *schedulingUnit) {
-		if u.timer != nil {
-			u.timer.Stop()
-		}
-		if owned[u.ID()] == u {
-			delete(owned, u.ID())
-		}
-	}
+	release := s.release
 
 	for {
 		select {
@@ -798,10 +934,14 @@ func (s *internalScheduler) mainLoop() {
 
 		// Case 3b: A task run finished
 		case r := <-s.doneCh:
+			if s.running > 0 {
+				s.running--
+			}
 			s.handleRunResult(r)
 			if !s.isRegistered(r.unit) {
 				release(r.unit)
 			}
+			s.dispatch()
 
 		// Case 4: Task timer fired, ready for processing
 		case su := <-s.tasksIn:

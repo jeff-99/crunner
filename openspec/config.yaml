@@ -8,12 +8,17 @@ context: |
   Goal: harden it and close the most relevant gaps with go-co-op/gocron v2, while keeping the
   window semantics. Prefer the standard library; avoid new third-party dependencies.
   Changes are intentionally small and self-contained so they can be reviewed and implemented one
-  at a time, each on its own branch. Breaking API changes are acceptable before v1.0.0, but each
-  change must state them explicitly.
+  at a time, each on its own branch. Breaking changes (API and behaviour) are acceptable before
+  v1.0.0, but each change must state them explicitly. A breaking change replaces the old behaviour
+  outright: no backward-compatibility layers, deprecated aliases, shims, or opt-out flags.
 
 rules:
   proposal:
     - State any breaking API change explicitly in Impact
+    - Mark breaking behaviour changes as BREAKING too, not only API changes
     - List which other proposed changes this one depends on, if any
+  design:
+    - Do not design backward compatibility for breaking changes (no shims, aliases or opt-out options); the old behaviour is removed
   tasks:
     - Every behaviour change needs a test task; use testing/synctest for time-dependent tests
+    - Do not add tasks for deprecation paths or compatibility layers; update existing tests to the new behaviour instead
