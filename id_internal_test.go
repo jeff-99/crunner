@@ -39,7 +39,7 @@ func TestGeneratedIDIsStable(t *testing.T) {
 				assert.Equal(t, keys[0], su.ID())
 				assert.Equal(t, su.ID(), su.ID(), "ID must not change between calls")
 
-				assert.NoError(t, s.RemoveTask(keys[0]))
+				assert.NoError(t, s.RemoveTask(context.Background(), keys[0]))
 				assert.Empty(t, s.ScheduledTasks())
 			}
 		})

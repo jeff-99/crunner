@@ -45,3 +45,15 @@ func TestPriorityOption(t *testing.T) {
 	WithPriority(-5)(&opts)
 	assert.Equal(t, -5, opts.Priority)
 }
+
+func TestStateStoreOption(t *testing.T) {
+	_, isMemory := New().(*internalScheduler).stateStore.(*MemoryStateStore)
+	assert.True(t, isMemory)
+
+	custom := NewMemoryStateStore()
+	assert.Same(t, custom, New(WithStateStore(custom)).(*internalScheduler).stateStore)
+
+	kept, isMemory := New(WithStateStore(nil)).(*internalScheduler).stateStore.(*MemoryStateStore)
+	assert.True(t, isMemory)
+	assert.NotNil(t, kept)
+}

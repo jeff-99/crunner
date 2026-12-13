@@ -413,7 +413,7 @@ func TestRemovedQueuedRunNeverExecutes(t *testing.T) {
 			if replace {
 				mustRegister(t, sch, r.work("new", time.Second), every(time.Hour), s.WithID("t"))
 			} else {
-				assert.NoError(t, sch.RemoveTask("t"))
+				assert.NoError(t, sch.RemoveTask(context.Background(), "t"))
 			}
 
 			time.Sleep(60 * time.Second)
@@ -487,7 +487,7 @@ func TestConcurrentLimitUnderRace(t *testing.T) {
 						return nil
 					}), every(time.Second), s.WithID(id), s.WithPriority(i%3))
 					if i%4 == 0 {
-						_ = sch.RemoveTask(id)
+						_ = sch.RemoveTask(context.Background(), id)
 					}
 					time.Sleep(500 * time.Millisecond)
 					_ = sch.ScheduledTasks()

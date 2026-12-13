@@ -208,7 +208,7 @@ func TestRemovingTaskStopsExecution(t *testing.T) {
 		tickXSeconds(2 * time.Second)
 		assert.Equal(t, int32(2), count.Load())
 
-		scheduler.RemoveTask("test-task")
+		scheduler.RemoveTask(context.Background(), "test-task")
 
 		tickXSeconds(2 * time.Second)
 
@@ -741,7 +741,7 @@ func TestRemoveTaskRepeatedly(t *testing.T) {
 		assert.Equal(t, int32(1), count.Load(), "Task should run once before removal")
 
 		// Remove the task (first time)
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.NoError(t, err, "First RemoveTask should succeed")
 
 		// Wait to ensure it doesn't run again
@@ -749,9 +749,9 @@ func TestRemoveTaskRepeatedly(t *testing.T) {
 		assert.Equal(t, int32(1), count.Load(), "Task should not run after removal")
 
 		// Remove the task again (second time)
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.Error(t, err, "Second RemoveTask for the same ID should fail")
-		assert.Contains(t, err.Error(), fmt.Sprintf("task with id %s not found", taskID), "Error message should indicate task not found")
+		assert.ErrorIs(t, err, s.ErrTaskNotFound)
 
 		scheduler.Stop(context.Background())
 	})
@@ -791,7 +791,7 @@ func TestRemoveTaskRemovedCallback(t *testing.T) {
 		assert.Equal(t, int32(0), cancelCallbackCount.Load(), "Cancel callback should not have run yet")
 
 		// Remove the task
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.NoError(t, err, "RemoveTask should succeed")
 
 		// Allow time for the cancel callback goroutine to execute
@@ -1013,7 +1013,7 @@ func TestStressConcurrentRegisterReplaceRemoveStop(t *testing.T) {
 					s.WithID(id),
 				)
 				if i%3 == 0 {
-					_ = scheduler.RemoveTask(id)
+					_ = scheduler.RemoveTask(context.Background(), id)
 				}
 			}
 		}()
@@ -1040,7 +1040,7 @@ func TestSupersededTaskPendingTimerDoesNotRun(t *testing.T) {
 				s.WithID("task"),
 			)
 		},
-		"removed": func(scheduler s.Scheduler) error { return scheduler.RemoveTask("task") },
+		"removed": func(scheduler s.Scheduler) error { return scheduler.RemoveTask(context.Background(), "task") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1134,7 +1134,7 @@ func TestConcurrentRemoveSameIDSucceedsOnce(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				if scheduler.RemoveTask("victim") == nil {
+				if scheduler.RemoveTask(context.Background(), "victim") == nil {
 					successes.Add(1)
 				}
 			}()
@@ -1876,7 +1876,7 @@ func TestRemovingOrReplacingTaskDoesNotCallSkipCallback(t *testing.T) {
 		tickXSeconds(time.Second)
 
 		assert.NoError(t, register("replaced")) // replaces
-		assert.NoError(t, scheduler.RemoveTask("removed"))
+		assert.NoError(t, scheduler.RemoveTask(context.Background(), "removed"))
 		synctest.Wait()
 		scheduler.Stop(context.Background())
 
@@ -2072,7 +2072,7 @@ func TestScheduledTasksAreSortedAndIncludeGeneratedIDs(t *testing.T) {
 		info, ok := scheduler.Task(generated)
 		assert.True(t, ok, "a generated ID can be used for lookup")
 		assert.Equal(t, generated, info.ID)
-		assert.NoError(t, scheduler.RemoveTask(generated), "and for removal")
+		assert.NoError(t, scheduler.RemoveTask(context.Background(), generated), "and for removal")
 		assert.Len(t, scheduler.ScheduledTasks(), 3)
 	}
 }
@@ -2172,7 +2172,7 @@ func TestStartStopRegisterRemoveAreRaceFree(t *testing.T) {
 				id := fmt.Sprintf("r%d-%d", g, i%3)
 				_ = scheduler.RegisterTask(okTask, s.WithIntervalSchedule(time.Millisecond), s.WithID(id),
 					s.WithRemovedCallback(func(context.Context) {}))
-				_ = scheduler.RemoveTask(id)
+				_ = scheduler.RemoveTask(context.Background(), id)
 			}
 		}()
 	}

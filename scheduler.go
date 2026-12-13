@@ -75,6 +75,18 @@ func WithMaxConcurrentRuns(n int) SchedulerOption {
 	}
 }
 
+// WithStateStore sets the store that saves task progress and receives run records (default: an in-memory
+// store, see NewMemoryStateStore). A task's state is loaded when it is first scheduled, and saved after
+// every run and skip. Store calls happen on the scheduler's main loop, bounded by the schedule timeout:
+// a store must be fast and respect its context. A nil store keeps the default.
+func WithStateStore(store StateStore) SchedulerOption {
+	return func(o *internalScheduler) {
+		if store != nil {
+			o.stateStore = store
+		}
+	}
+}
+
 type (
 	SuccessCallback func(ctx context.Context)
 	ErrorCallback   func(ctx context.Context, err error)
@@ -213,7 +225,14 @@ func WithRemovedCallback(f RemovedCallback) SchedulingOption {
 
 type Scheduler interface {
 	RegisterTask(task Task, schedule Schedule, options ...SchedulingOption) error
-	RemoveTask(string) error
+	// RemoveTask unregisters a task, calls its removed callback and deletes its saved state from the state
+	// store, using ctx for the deletion. An unknown ID returns an error wrapping ErrTaskNotFound. When the
+	// deletion fails, the task is still removed and the returned error wraps the store's error.
+	//
+	// Removing a task discards its progress: to stop a process and resume later, call Stop instead. A run
+	// of the task that finishes at the very moment of removal can still write its state back, which a later
+	// registration of the same ID would then resume from.
+	RemoveTask(ctx context.Context, id string) error
 	// ScheduledTasks returns a snapshot of every registered task, ordered by ID.
 	ScheduledTasks() []TaskInfo
 	// Task returns a snapshot of the task with the given ID, and false when it is not registered.
@@ -288,6 +307,7 @@ type internalScheduler struct {
 	taskTimeout     time.Duration
 	scheduleTimeout time.Duration
 	queueSize       int
+	stateStore      StateStore
 	// maxConcurrentRuns is the slot limit; 0 means unlimited.
 	maxConcurrentRuns int
 
@@ -366,9 +386,10 @@ func (su *schedulingUnit) publish() {
 // runResult is sent by a task goroutine to the main loop, the sole owner of
 // per-task mutable state, when a run has finished.
 type runResult struct {
-	unit  *schedulingUnit
-	start time.Time
-	err   error
+	unit     *schedulingUnit
+	start    time.Time
+	finished time.Time
+	err      error
 }
 
 type schedulingUnit struct {
@@ -395,6 +416,8 @@ type schedulingUnit struct {
 	timer *time.Timer
 
 	backfilling bool
+	// restored is true once the unit's saved state has been loaded (or there was none).
+	restored bool
 	// retryPending makes the next timer of a backfilling unit fire after backfillRetryDelay.
 	retryPending bool
 
@@ -425,6 +448,7 @@ func New(opts ...SchedulerOption) Scheduler {
 		taskTimeout:     30 * 24 * time.Hour,
 		scheduleTimeout: time.Minute,
 		queueSize:       100,
+		stateStore:      NewMemoryStateStore(),
 	}
 	scheduler.state.Store(stateIdle) // Initialize state
 
@@ -534,6 +558,10 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	schedCtx := s.currentCtx()
 	ctx, cancel := withOptionalTimeout(schedCtx, s.scheduleTimeout)
 	defer cancel()
+
+	if !su.restored && !s.restore(ctx, su) {
+		return
+	}
 
 	isBackfill := su.options.Backfill && su.options.NotBefore != nil
 	now := time.Now()
@@ -684,6 +712,7 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 			f(ctx, skippedMeta)
 		}()
 	}
+	s.record(su, RunRecord{Outcome: RunSkipped, SkippedAt: now})
 	skippedEnd := su.meta.TriggerWindowEnd
 	s.scheduleWindow(su, &skippedEnd)
 }
@@ -804,13 +833,90 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 		select {
 		case <-schedCtx.Done():
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Scheduler context done, not reporting run result.")
-		case s.doneCh <- runResult{unit: taskUnit, start: now, err: err}:
+		case s.doneCh <- runResult{unit: taskUnit, start: now, finished: finished, err: err}:
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Run result sent to main loop.")
 		}
 	}(su)
 }
 
 // handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
+// restore loads the unit's saved state the first time it is scheduled. It reports false when the load
+// failed: the unit is then left unscheduled, like after a schedule error, and loads again at the next Start.
+func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) bool {
+	state, found, err := s.stateStore.Load(ctx, su.ID())
+	if err != nil {
+		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to load task state; task is not scheduled until the next Start")
+		su.nextRun = time.Time{}
+		su.publish()
+		return false
+	}
+	su.restored = true
+	if !found {
+		return true
+	}
+
+	su.coveredUntil = state.CoveredUntil
+	su.hasRun = true
+	m := su.meta
+	m.Count = state.Count
+	m.SuccessfulCount = state.SuccessfulCount
+	m.ErrorCount = state.ErrorCount
+	m.LastRunTime = optionalTime(state.LastRunTime)
+	m.LastSuccessfulRunTime = optionalTime(state.LastSuccessfulRunTime)
+	m.LastErroredRunTime = optionalTime(state.LastErroredRunTime)
+	if state.LastError != "" {
+		m.LastError = errors.New(state.LastError)
+	}
+	su.lastReportedCount = m.Count
+	su.lastReportedSuccessCount = m.SuccessfulCount
+	su.lastReportedErrorCount = m.ErrorCount
+	su.publish()
+	return true
+}
+
+func optionalTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func timeOrZero(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
+// record passes the unit's state and the record of a run or skip to the store. A failure is logged and
+// the unit carries on from memory.
+func (s *internalScheduler) record(su *schedulingUnit, run RunRecord) {
+	m := su.meta
+	state := TaskState{
+		TaskID:                su.ID(),
+		CoveredUntil:          su.coveredUntil,
+		Count:                 m.Count,
+		SuccessfulCount:       m.SuccessfulCount,
+		ErrorCount:            m.ErrorCount,
+		LastRunTime:           timeOrZero(m.LastRunTime),
+		LastSuccessfulRunTime: timeOrZero(m.LastSuccessfulRunTime),
+		LastErroredRunTime:    timeOrZero(m.LastErroredRunTime),
+	}
+	if m.LastError != nil {
+		state.LastError = m.LastError.Error()
+	}
+	run.TaskID = su.ID()
+	run.WindowStart = m.TriggerWindowStart
+	run.WindowEnd = m.TriggerWindowEnd
+	run.ExpectedTriggerTime = m.ExpectedTriggerTime
+
+	ctx, cancel := withOptionalTimeout(s.currentCtx(), s.scheduleTimeout)
+	defer cancel()
+	if err := s.stateStore.Record(ctx, state, run); err != nil {
+		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to save task state")
+	}
+}
+
 func (s *internalScheduler) handleRunResult(r runResult) {
 	su := r.unit
 	now := r.start
@@ -838,6 +944,12 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Run result for overwritten or removed task, not rescheduling")
 		return
 	}
+	run := RunRecord{Outcome: RunSucceeded, Started: r.start, Finished: r.finished}
+	if r.err != nil {
+		run.Outcome = RunFailed
+		run.Error = r.err.Error()
+	}
+	s.record(su, run)
 	if r.err == nil {
 		s.scheduleTask(su)
 		return
@@ -1125,10 +1237,10 @@ func (s *internalScheduler) Task(id string) (TaskInfo, bool) {
 	return *value.(*schedulingUnit).info.Load(), true
 }
 
-func (s *internalScheduler) RemoveTask(id string) error {
+func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
 	taskValue, loaded := s.tasks.LoadAndDelete(id)
 	if !loaded {
-		return fmt.Errorf("task with id %s not found", id)
+		return fmt.Errorf("task with id %s: %w", id, ErrTaskNotFound)
 	}
 	su := taskValue.(*schedulingUnit)
 
@@ -1144,6 +1256,14 @@ func (s *internalScheduler) RemoveTask(id string) error {
 		s.logger.Trace().Str("task", id).Msg("Calling removed callback for removed task")
 		f := *su.onRemoved
 		go f(callbackCtx)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.stateStore.Delete(ctx, id); err != nil {
+		s.logger.Error().Err(err).Str("task", id).Msg("Failed to delete task state")
+		return fmt.Errorf("crunner: delete state of task %s: %w", id, err)
 	}
 
 	return nil
