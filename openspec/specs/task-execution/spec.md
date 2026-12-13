@@ -40,7 +40,7 @@ When backfill is enabled and NotBefore is set, the scheduler SHALL run the task 
 - **THEN** it runs back-to-back for each past window and then continues on schedule
 
 ### Requirement: Drift skipping
-The expected trigger time of a run SHALL be the end of its trigger window. When a task that is not backfilling would start more than its maximum drift (default 30 seconds) after its expected trigger time, for whatever reason including the time taken by its own previous run, the run SHALL be skipped: it SHALL NOT be executed and the task's skip callback SHALL be invoked once. The next run's window SHALL start at the skipped window's start and end at the first point of the schedule's sequence after the current time, and that run SHALL be triggered at that end as normal. No part of the timeline SHALL be left uncovered. A run that would start late by at most the maximum drift SHALL start immediately. The skip callback SHALL be invoked asynchronously so that it never blocks scheduling, and any number of simultaneous skips SHALL NOT stall the scheduler. The removed callback SHALL NOT be invoked for a skipped run.
+The expected trigger time of a run SHALL be the end of its trigger window. When a task that is not backfilling would start more than its maximum drift (default 30 seconds) after its expected trigger time, for whatever reason including the time taken by its own previous run or time spent waiting in the ready queue for a free slot, the run SHALL be skipped: it SHALL NOT be executed and the task's skip callback SHALL be invoked once. The next run's window SHALL start at the skipped window's start and end at the first point of the schedule's sequence after the current time, and that run SHALL be triggered at that end as normal. No part of the timeline SHALL be left uncovered. A run that would start late by at most the maximum drift SHALL start immediately. The skip callback SHALL be invoked asynchronously so that it never blocks scheduling, and any number of simultaneous skips SHALL NOT stall the scheduler. The removed callback SHALL NOT be invoked for a skipped run.
 
 #### Scenario: Excessive drift
 - **WHEN** an interval task of 10 seconds with MaxDrift 5 seconds has window [10s, 20s) and its timer fires at 27s
@@ -81,6 +81,16 @@ The expected trigger time of a run SHALL be the end of its trigger window. When 
 #### Scenario: Skip metadata
 - **WHEN** a run with window [10s, 20s) is skipped for drift at 27s
 - **THEN** the skip callback receives trigger metadata with window start 10s, window end 20s, the run's expected trigger time, and 27s as actual trigger time
+
+#### Scenario: Skipped after waiting for a slot
+- **GIVEN** a scheduler with a maximum of 1 concurrent run, whose slot is taken by a run that returns at 28s, and an interval task of 10 seconds with MaxDrift 5 seconds whose run for window [10s, 20s) is queued at 20s
+- **WHEN** the slot becomes free at 28s
+- **THEN** the queued run is not executed, the skip callback is called once with 28s as actual trigger time, and the next run has window [10s, 30s) and is triggered at 30s
+
+#### Scenario: Queued run within drift
+- **GIVEN** the same setup, but the slot becomes free at 23s
+- **WHEN** the queued run is started
+- **THEN** it executes with window [10s, 20s) and 23s as actual trigger time, and the skip callback is not called
 
 ### Requirement: Non-overlapping runs
 A task SHALL NOT run concurrently with itself; the next run is scheduled only after the current run returns.
