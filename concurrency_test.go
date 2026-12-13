@@ -45,7 +45,7 @@ func (r *recorder) times(name string) []time.Duration {
 
 // work records its start and holds its slot for d, ignoring cancellation unless d is negative.
 func (r *recorder) work(name string, d time.Duration) s.Task {
-	return func(ctx context.Context, meta s.TriggerMetadata) error {
+	return func(ctx context.Context, inv *s.Invocation) error {
 		r.record(name)
 		if d < 0 {
 			<-ctx.Done()
@@ -61,7 +61,7 @@ func (r *recorder) work(name string, d time.Duration) s.Task {
 func gate(t *testing.T, sch s.Scheduler, r *recorder, until time.Duration) {
 	t.Helper()
 	var first atomic.Bool
-	mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+	mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 		if first.CompareAndSwap(false, true) {
 			if until < 0 {
 				<-ctx.Done()
@@ -92,7 +92,7 @@ func TestConcurrencyLimitCapsParallelRuns(t *testing.T) {
 		sch := start(t, s.WithMaxConcurrentRuns(2))
 		var cur, peak atomic.Int32
 		var total atomic.Int32
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			n := cur.Add(1)
 			for {
 				p := peak.Load()
@@ -130,7 +130,7 @@ func TestNoConcurrencyLimitByDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sch := start(t)
 		var cur atomic.Int32
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			cur.Add(1)
 			time.Sleep(10 * time.Second)
 			return nil
@@ -211,23 +211,37 @@ func TestQueueStartsClosestToDriftLimitFirst(t *testing.T) {
 	})
 }
 
+// invView is a copy of what an InvocationInfo reported, for assertions after the callback returned.
+type invView struct {
+	TaskID   string
+	Window   s.Window
+	Expected time.Time
+	Started  time.Time
+	Tags     map[string]string
+	Stats    s.Stats
+}
+
+func view(i s.InvocationInfo) invView {
+	return invView{i.TaskID(), i.Window(), i.ExpectedAt(), i.StartedAt(), i.Tags(), i.Stats()}
+}
+
 type skipRecord struct {
 	mu    sync.Mutex
-	metas []s.TriggerMetadata
+	metas []invView
 }
 
 func (k *skipRecord) cb() s.SchedulingOption {
-	return s.WithSkipCallback(func(ctx context.Context, m s.TriggerMetadata) {
+	return s.WithSkipCallback(func(ctx context.Context, inv s.InvocationInfo) {
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		k.metas = append(k.metas, m)
+		k.metas = append(k.metas, view(inv))
 	})
 }
 
-func (k *skipRecord) get() []s.TriggerMetadata {
+func (k *skipRecord) get() []invView {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return append([]s.TriggerMetadata(nil), k.metas...)
+	return append([]invView(nil), k.metas...)
 }
 
 func TestQueuedRunSkippedAfterWaiting(t *testing.T) {
@@ -237,9 +251,9 @@ func TestQueuedRunSkippedAfterWaiting(t *testing.T) {
 		var metas sync.Map
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		gate(t, sch, r, 28*time.Second)
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			r.record("t")
-			metas.Store(len(r.times("t")), m)
+			metas.Store(len(r.times("t")), view(inv))
 			return nil
 		}, every(10*time.Second), s.WithID("t"), s.WithMaxDrift(5*time.Second), skips.cb())
 
@@ -247,9 +261,9 @@ func TestQueuedRunSkippedAfterWaiting(t *testing.T) {
 		synctest.Wait()
 		got := skips.get()
 		if assert.Len(t, got, 1) {
-			assert.Equal(t, r.t0, got[0].TriggerWindowStart)
-			assert.Equal(t, r.t0.Add(10*time.Second), got[0].TriggerWindowEnd)
-			assert.Equal(t, r.t0.Add(28*time.Second), got[0].ActualTriggerTime)
+			assert.Equal(t, r.t0, got[0].Window.Start)
+			assert.Equal(t, r.t0.Add(10*time.Second), got[0].Window.End)
+			assert.Equal(t, r.t0.Add(28*time.Second), got[0].Started)
 		}
 		assert.Empty(t, r.times("t"))
 
@@ -257,8 +271,8 @@ func TestQueuedRunSkippedAfterWaiting(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, []time.Duration{30 * time.Second}, r.times("t"))
 		m, _ := metas.Load(1)
-		assert.Equal(t, r.t0, m.(s.TriggerMetadata).TriggerWindowStart)
-		assert.Equal(t, r.t0.Add(30*time.Second), m.(s.TriggerMetadata).TriggerWindowEnd)
+		assert.Equal(t, r.t0, m.(invView).Window.Start)
+		assert.Equal(t, r.t0.Add(30*time.Second), m.(invView).Window.End)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
@@ -267,12 +281,13 @@ func TestQueuedRunWithinDrift(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newRecorder()
 		var skips skipRecord
-		var meta atomic.Pointer[s.TriggerMetadata]
+		var meta atomic.Pointer[invView]
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		gate(t, sch, r, 13*time.Second)
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			if meta.Load() == nil {
-				meta.Store(&m)
+				v := view(inv)
+				meta.Store(&v)
 			}
 			r.record("t")
 			return nil
@@ -282,9 +297,9 @@ func TestQueuedRunWithinDrift(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, 13*time.Second, r.times("t")[0])
 		m := meta.Load()
-		assert.Equal(t, r.t0, m.TriggerWindowStart)
-		assert.Equal(t, r.t0.Add(10*time.Second), m.TriggerWindowEnd)
-		assert.Equal(t, r.t0.Add(13*time.Second), m.ActualTriggerTime)
+		assert.Equal(t, r.t0, m.Window.Start)
+		assert.Equal(t, r.t0.Add(10*time.Second), m.Window.End)
+		assert.Equal(t, r.t0.Add(13*time.Second), m.Started)
 		assert.Empty(t, skips.get())
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
@@ -359,7 +374,7 @@ func TestSkipCallbackDoesNotTakeSlot(t *testing.T) {
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		gate(t, sch, r, 28*time.Second)
 		mustRegister(t, sch, r.work("t", time.Second), every(10*time.Second), s.WithID("t"), s.WithMaxDrift(5*time.Second),
-			s.WithSkipCallback(func(ctx context.Context, m s.TriggerMetadata) {
+			s.WithSkipCallback(func(ctx context.Context, inv s.InvocationInfo) {
 				entered.Store(true)
 				<-release
 			}))
@@ -388,8 +403,8 @@ func TestInspectQueuedRun(t *testing.T) {
 		assert.True(t, info.Queued)
 		assert.False(t, info.Running)
 		assert.Equal(t, 4, info.Priority)
-		assert.Equal(t, r.t0, info.WindowStart)
-		assert.Equal(t, r.t0.Add(10*time.Second), info.WindowEnd)
+		assert.Equal(t, r.t0, info.Window.Start)
+		assert.Equal(t, r.t0.Add(10*time.Second), info.Window.End)
 		assert.Equal(t, r.t0.Add(10*time.Second), info.NextRunTime)
 
 		time.Sleep(14 * time.Second)
@@ -433,15 +448,15 @@ func TestStopDropsQueuedRuns(t *testing.T) {
 		var firstStart atomic.Pointer[time.Time]
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		gate(t, sch, r, -1)
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			r.record("t")
 			if firstStart.Load() == nil {
-				ws := m.TriggerWindowStart
+				ws := inv.Window().Start
 				firstStart.Store(&ws)
 			}
 			return nil
 		}, every(10*time.Second), s.WithID("t"), s.WithMaxDrift(5*time.Second), skips.cb(),
-			s.WithSuccessCallback(func(ctx context.Context) { successes.Add(1) }),
+			s.WithSuccessCallback(func(ctx context.Context, inv s.InvocationInfo) { successes.Add(1) }),
 			s.WithRemovedCallback(func(ctx context.Context) { removed.Add(1) }))
 
 		time.Sleep(15 * time.Second)

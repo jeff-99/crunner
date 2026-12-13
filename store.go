@@ -13,6 +13,8 @@ var ErrTaskNotFound = errors.New("task not found")
 // TaskState is the progress of a task that a StateStore saves and restores. It is keyed by task ID.
 type TaskState struct {
 	TaskID string
+	// Tags are the task's tags at the time of saving; see WithTags.
+	Tags map[string]string
 	// CoveredUntil is the start of the task's next window: the end of its last successful window.
 	CoveredUntil time.Time
 
@@ -27,32 +29,36 @@ type TaskState struct {
 	LastError string
 }
 
-// RunOutcome is how a run ended.
-type RunOutcome int
+// Outcome is how an invocation ended.
+type Outcome int
 
 const (
-	RunSucceeded RunOutcome = iota
-	RunFailed
-	RunSkipped
+	Succeeded Outcome = iota
+	Failed
+	Skipped
 )
 
-// RunRecord describes one finished or skipped run. A store may write it to a log.
-type RunRecord struct {
-	TaskID              string
-	WindowStart         time.Time
-	WindowEnd           time.Time
+// InvocationRecord describes one finished or skipped invocation. A store may write it to a log.
+type InvocationRecord struct {
+	TaskID string
+	Tags   map[string]string
+	Window Window
+	// ExpectedTriggerTime is when the invocation was due: the end of its window.
 	ExpectedTriggerTime time.Time
-	Outcome             RunOutcome
-	// Error is the text of the run's error when Outcome is RunFailed.
+	Outcome             Outcome
+	// Error is the text of the invocation's error when Outcome is Failed.
 	Error string
-	// Started and Finished are set for executed runs, SkippedAt for skipped runs.
+	// Annotations are what the task recorded with Invocation.Annotate, including when it failed or
+	// panicked. A skipped invocation has none.
+	Annotations map[string]string
+	// Started and Finished are set for executed invocations, SkippedAt for skipped ones.
 	Started   time.Time
 	Finished  time.Time
 	SkippedAt time.Time
 }
 
 // StateStore saves the progress of tasks so that they resume from their last successful window after a
-// restart or a re-registration, and receives a record of every run and skip.
+// restart or a re-registration, and receives a record of every invocation.
 //
 // Delivery is at-least-once: a crash between a run finishing and Record returning, or a failed Record,
 // makes the window run again, so tasks should be idempotent per window. Calls are made on the scheduler's
@@ -63,7 +69,7 @@ type StateStore interface {
 	Load(ctx context.Context, taskID string) (state TaskState, found bool, err error)
 	// Record saves the task's new state and receives the record of the run or skip that caused it,
 	// in one call so that a store can save both atomically.
-	Record(ctx context.Context, state TaskState, run RunRecord) error
+	Record(ctx context.Context, state TaskState, run InvocationRecord) error
 	// Delete removes the saved state of a task.
 	Delete(ctx context.Context, taskID string) error
 }
@@ -87,7 +93,7 @@ func (m *MemoryStateStore) Load(_ context.Context, taskID string) (TaskState, bo
 	return state, ok, nil
 }
 
-func (m *MemoryStateStore) Record(_ context.Context, state TaskState, _ RunRecord) error {
+func (m *MemoryStateStore) Record(_ context.Context, state TaskState, _ InvocationRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.states[state.TaskID] = state

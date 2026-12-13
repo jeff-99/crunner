@@ -29,7 +29,7 @@ func TestGeneratedIDIsStable(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := New().(*internalScheduler)
-			assert.NoError(t, s.RegisterTask(func(context.Context, TriggerMetadata) error { return nil }, WithIntervalSchedule(time.Second), opts...))
+			assert.NoError(t, s.RegisterTask(func(context.Context, *Invocation) error { return nil }, WithIntervalSchedule(time.Second), opts...))
 
 			keys := storedKeys(s)
 			if assert.Len(t, keys, 1) {

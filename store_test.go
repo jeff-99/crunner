@@ -21,7 +21,7 @@ type testStore struct {
 	mu        sync.Mutex
 	loads     int
 	deletes   int
-	records   []s.RunRecord
+	records   []s.InvocationRecord
 	states    []s.TaskState
 	loadErr   error
 	recordErr error
@@ -41,7 +41,7 @@ func (ts *testStore) Load(ctx context.Context, id string) (s.TaskState, bool, er
 	return ts.mem.Load(ctx, id)
 }
 
-func (ts *testStore) Record(ctx context.Context, state s.TaskState, run s.RunRecord) error {
+func (ts *testStore) Record(ctx context.Context, state s.TaskState, run s.InvocationRecord) error {
 	ts.mu.Lock()
 	ts.records = append(ts.records, run)
 	ts.states = append(ts.states, state)
@@ -70,10 +70,10 @@ func (ts *testStore) set(f func()) {
 	f()
 }
 
-func (ts *testStore) snapshot() (recs []s.RunRecord, states []s.TaskState) {
+func (ts *testStore) snapshot() (recs []s.InvocationRecord, states []s.TaskState) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	return append([]s.RunRecord(nil), ts.records...), append([]s.TaskState(nil), ts.states...)
+	return append([]s.InvocationRecord(nil), ts.records...), append([]s.TaskState(nil), ts.states...)
 }
 
 func (ts *testStore) loadCount() int {
@@ -91,7 +91,7 @@ func TestMemoryStateStore(t *testing.T) {
 	assert.False(t, found)
 
 	st := s.TaskState{TaskID: "a", CoveredUntil: time.Unix(10, 0), Count: 2, LastError: "boom"}
-	assert.NoError(t, m.Record(ctx, st, s.RunRecord{TaskID: "a"}))
+	assert.NoError(t, m.Record(ctx, st, s.InvocationRecord{TaskID: "a"}))
 	got, found, err := m.Load(ctx, "a")
 	assert.NoError(t, err)
 	assert.True(t, found)
@@ -106,7 +106,7 @@ func TestMemoryStateStore(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = m.Record(ctx, s.TaskState{TaskID: "c", Count: i}, s.RunRecord{})
+			_ = m.Record(ctx, s.TaskState{TaskID: "c", Count: i}, s.InvocationRecord{})
 			_, _, _ = m.Load(ctx, "c")
 			_ = m.Delete(ctx, "d")
 		}()
@@ -115,15 +115,15 @@ func TestMemoryStateStore(t *testing.T) {
 }
 
 func okTask(w *windowLog) s.Task {
-	return func(ctx context.Context, m s.TriggerMetadata) error {
-		w.add(m)
+	return func(ctx context.Context, inv *s.Invocation) error {
+		w.add(inv)
 		return nil
 	}
 }
 
 func failTask(w *windowLog) s.Task {
-	return func(ctx context.Context, m s.TriggerMetadata) error {
-		w.add(m)
+	return func(ctx context.Context, inv *s.Invocation) error {
+		w.add(inv)
 		return errors.New("boom")
 	}
 }
@@ -210,7 +210,7 @@ func TestSavedStateBeatsNotBefore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newTestStore()
 		w := newWindowLog()
-		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-500 * time.Second)}, s.RunRecord{}))
+		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-500 * time.Second)}, s.InvocationRecord{}))
 
 		b := start(t, s.WithStateStore(store))
 		mustRegister(t, b, okTask(w), every(10*time.Second), s.WithID("bf"),
@@ -255,7 +255,7 @@ func TestLoadErrorKeepsTaskUnscheduledUntilNextStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newTestStore()
 		w := newWindowLog()
-		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-50 * time.Second)}, s.RunRecord{}))
+		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-50 * time.Second)}, s.InvocationRecord{}))
 		store.set(func() { store.loadErr = errors.New("store down") })
 
 		sch := start(t, s.WithStateStore(store))
@@ -298,7 +298,7 @@ func TestStopAndStartDoNotReloadOrLoseProgress(t *testing.T) {
 	})
 }
 
-func recordsOf(store *testStore, id string) (recs []s.RunRecord, states []s.TaskState) {
+func recordsOf(store *testStore, id string) (recs []s.InvocationRecord, states []s.TaskState) {
 	all, allStates := store.snapshot()
 	for i, r := range all {
 		if r.TaskID == id {
@@ -315,7 +315,7 @@ func TestRecordsFailureAndSuccess(t *testing.T) {
 		t0 := time.Now()
 		var calls atomic.Int32
 		sch := start(t, s.WithStateStore(store))
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			if calls.Add(1) == 1 {
 				time.Sleep(2 * time.Second)
 				return errors.New("boom")
@@ -327,10 +327,10 @@ func TestRecordsFailureAndSuccess(t *testing.T) {
 		synctest.Wait()
 		recs, states := recordsOf(store, "t")
 		if assert.Len(t, recs, 2) {
-			assert.Equal(t, s.RunFailed, recs[0].Outcome)
+			assert.Equal(t, s.Failed, recs[0].Outcome)
 			assert.Equal(t, "boom", recs[0].Error)
-			assert.Equal(t, t0, recs[0].WindowStart)
-			assert.Equal(t, t0.Add(10*time.Second), recs[0].WindowEnd)
+			assert.Equal(t, t0, recs[0].Window.Start)
+			assert.Equal(t, t0.Add(10*time.Second), recs[0].Window.End)
 			assert.Equal(t, t0.Add(10*time.Second), recs[0].ExpectedTriggerTime)
 			assert.Equal(t, t0.Add(10*time.Second), recs[0].Started)
 			assert.Equal(t, t0.Add(12*time.Second), recs[0].Finished)
@@ -339,8 +339,8 @@ func TestRecordsFailureAndSuccess(t *testing.T) {
 			assert.Equal(t, 1, states[0].ErrorCount)
 			assert.Equal(t, "boom", states[0].LastError)
 
-			assert.Equal(t, s.RunSucceeded, recs[1].Outcome)
-			assert.Equal(t, t0.Add(20*time.Second), recs[1].WindowEnd)
+			assert.Equal(t, s.Succeeded, recs[1].Outcome)
+			assert.Equal(t, t0.Add(20*time.Second), recs[1].Window.End)
 			assert.Equal(t, t0.Add(20*time.Second), states[1].CoveredUntil)
 			assert.Equal(t, 2, states[1].Count)
 			assert.Equal(t, 1, states[1].SuccessfulCount)
@@ -355,7 +355,7 @@ func TestRecordsSkip(t *testing.T) {
 		t0 := time.Now()
 		var gateRuns atomic.Int32
 		sch := start(t, s.WithStateStore(store), s.WithMaxConcurrentRuns(1))
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			if gateRuns.Add(1) == 1 {
 				time.Sleep(20 * time.Second)
 			}
@@ -367,9 +367,9 @@ func TestRecordsSkip(t *testing.T) {
 		synctest.Wait()
 		recs, states := recordsOf(store, "t")
 		if assert.NotEmpty(t, recs) {
-			assert.Equal(t, s.RunSkipped, recs[0].Outcome)
-			assert.Equal(t, t0, recs[0].WindowStart)
-			assert.Equal(t, t0.Add(10*time.Second), recs[0].WindowEnd)
+			assert.Equal(t, s.Skipped, recs[0].Outcome)
+			assert.Equal(t, t0, recs[0].Window.Start)
+			assert.Equal(t, t0.Add(10*time.Second), recs[0].Window.End)
 			assert.Equal(t, t0.Add(25*time.Second), recs[0].SkippedAt)
 			assert.Equal(t, t0, states[0].CoveredUntil)
 		}
@@ -439,7 +439,7 @@ func TestRemoveTaskDeletesStateAndStartsFresh(t *testing.T) {
 
 func TestRemoveTaskWhileIdleDeletesState(t *testing.T) {
 	store := newTestStore()
-	assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "t", CoveredUntil: time.Unix(5, 0)}, s.RunRecord{}))
+	assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "t", CoveredUntil: time.Unix(5, 0)}, s.InvocationRecord{}))
 	sch := s.New(s.WithStateStore(store))
 	mustRegister(t, sch, okTask(newWindowLog()), every(time.Second), s.WithID("t"))
 	assert.NoError(t, sch.RemoveTask(context.Background(), "t"))
@@ -497,7 +497,7 @@ func TestRedeployContinuesBackfill(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newTestStore()
 		w := newWindowLog()
-		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-500 * time.Second)}, s.RunRecord{}))
+		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "bf", CoveredUntil: w.t0.Add(-500 * time.Second)}, s.InvocationRecord{}))
 		sch := s.New(s.WithStateStore(store))
 		bf := []s.SchedulingOption{s.WithID("bf"), s.WithBackfill(), s.WithNotBefore(w.t0.Add(-1000 * time.Second))}
 		mustRegister(t, sch, failTask(w), every(10*time.Second), bf...)

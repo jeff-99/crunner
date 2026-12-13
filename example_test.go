@@ -13,7 +13,7 @@ import (
 // an explicit ID.
 func ExampleScheduler_ScheduledTasks() {
 	scheduler := s.New()
-	task := func(ctx context.Context, meta s.TriggerMetadata) error { return nil }
+	task := func(ctx context.Context, inv *s.Invocation) error { return nil }
 
 	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Minute), s.WithID("report"))
 	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Hour), s.WithID("cleanup"))
@@ -37,19 +37,19 @@ func ExampleScheduler_ScheduledTasks() {
 func ExampleWithStateStore() {
 	store := s.NewMemoryStateStore()
 	notBefore := time.Now().Add(-10 * time.Hour).Truncate(time.Hour)
-	window := func(m s.TriggerMetadata) int { return int(m.TriggerWindowStart.Sub(notBefore) / time.Hour) }
+	window := func(inv *s.Invocation) int { return int(inv.Window().Start.Sub(notBefore) / time.Hour) }
 	options := []s.SchedulingOption{s.WithID("import"), s.WithBackfill(), s.WithNotBefore(notBefore)}
 
 	reached := make(chan struct{})
 	first := s.New(s.WithStateStore(store))
 	_ = first.Start(context.Background())
-	_ = first.RegisterTask(func(ctx context.Context, m s.TriggerMetadata) error {
-		if window(m) == 3 {
+	_ = first.RegisterTask(func(ctx context.Context, inv *s.Invocation) error {
+		if window(inv) == 3 {
 			close(reached)
 			<-ctx.Done()
 			return ctx.Err()
 		}
-		fmt.Println("first: window", window(m))
+		fmt.Println("first: window", window(inv))
 		return nil
 	}, s.WithIntervalSchedule(time.Hour), options...)
 	<-reached
@@ -59,9 +59,9 @@ func ExampleWithStateStore() {
 	var once sync.Once
 	second := s.New(s.WithStateStore(store))
 	_ = second.Start(context.Background())
-	_ = second.RegisterTask(func(ctx context.Context, m s.TriggerMetadata) error {
+	_ = second.RegisterTask(func(ctx context.Context, inv *s.Invocation) error {
 		once.Do(func() {
-			fmt.Println("second: window", window(m))
+			fmt.Println("second: window", window(inv))
 			close(resumed)
 		})
 		return nil

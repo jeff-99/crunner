@@ -21,16 +21,16 @@ type suspensions struct {
 	mu   sync.Mutex
 	ids  []string
 	errs []error
-	meta []s.TriggerMetadata
+	meta []invView
 }
 
 func (x *suspensions) cb() s.SuspendCallback {
-	return func(ctx context.Context, id string, m s.TriggerMetadata, err error) {
+	return func(ctx context.Context, inv s.InvocationInfo, err error) {
 		x.mu.Lock()
 		defer x.mu.Unlock()
-		x.ids = append(x.ids, id)
+		x.ids = append(x.ids, inv.TaskID())
 		x.errs = append(x.errs, err)
-		x.meta = append(x.meta, m)
+		x.meta = append(x.meta, view(inv))
 	}
 }
 
@@ -45,7 +45,7 @@ func TestSuccessResetsFailureCount(t *testing.T) {
 		var calls atomic.Int32
 		var sus suspensions
 		sch := start(t, s.WithSuspendCallback(sus.cb()))
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			n := calls.Add(1)
 			if n == 10 {
 				return nil
@@ -73,7 +73,7 @@ func TestSkipsDoNotCountTowardSuspension(t *testing.T) {
 		sch := start(t, s.WithMaxConcurrentRuns(1), s.WithMaxConsecutiveFailures(3), s.WithSuspendCallback(sus.cb()))
 		// The gate holds the only slot from 25s to 45s, so the task's run due at 30s is skipped at 45s.
 		var gate atomic.Int32
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			if gate.Add(1) == 1 {
 				time.Sleep(20 * time.Second)
 			}
@@ -129,8 +129,8 @@ func TestCaughtUpTaskIsSuspended(t *testing.T) {
 		if assert.Equal(t, 1, sus.count()) {
 			assert.Equal(t, "t", sus.ids[0])
 			assert.EqualError(t, sus.errs[0], "boom")
-			assert.Equal(t, w.t0, sus.meta[0].TriggerWindowStart)
-			assert.Equal(t, w.t0.Add(30*time.Second), sus.meta[0].TriggerWindowEnd)
+			assert.Equal(t, w.t0, sus.meta[0].Window.Start)
+			assert.Equal(t, w.t0.Add(30*time.Second), sus.meta[0].Window.End)
 		}
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
@@ -201,7 +201,7 @@ func TestSuspendCallbackDoesNotBlockAndStopWaits(t *testing.T) {
 		release := make(chan struct{})
 		var entered atomic.Bool
 		w := newWindowLog()
-		sch := start(t, s.WithMaxConsecutiveFailures(1), s.WithSuspendCallback(func(ctx context.Context, id string, m s.TriggerMetadata, err error) {
+		sch := start(t, s.WithMaxConsecutiveFailures(1), s.WithSuspendCallback(func(ctx context.Context, inv s.InvocationInfo, err error) {
 			entered.Store(true)
 			<-release
 		}))

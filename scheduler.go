@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"sort"
 	"sync"
@@ -88,8 +89,7 @@ func WithMaxConsecutiveFailures(n int) SchedulerOption {
 }
 
 // WithSuspendCallback sets a callback called once when a task is suspended after too many consecutive
-// failures (see WithMaxConsecutiveFailures), with the task ID, the trigger metadata of the run that failed
-// last and its error. It runs asynchronously, never blocks scheduling, and Stop waits for it.
+// failures (see WithMaxConsecutiveFailures), with the invocation that failed last and its error. It runs asynchronously, never blocks scheduling, and Stop waits for it.
 func WithSuspendCallback(f SuspendCallback) SchedulerOption {
 	return func(o *internalScheduler) {
 		o.onSuspend = f
@@ -109,13 +109,16 @@ func WithStateStore(store StateStore) SchedulerOption {
 }
 
 type (
-	// SuspendCallback is called when a task is suspended; see WithSuspendCallback.
-	SuspendCallback func(ctx context.Context, taskID string, meta TriggerMetadata, err error)
-	SuccessCallback func(ctx context.Context)
-	ErrorCallback   func(ctx context.Context, err error)
-	// SkipCallback is called when a run is skipped for drift. meta describes the skipped run: its trigger
-	// window, its expected trigger time and, as ActualTriggerTime, the moment the skip was decided.
-	SkipCallback func(ctx context.Context, meta TriggerMetadata)
+	// SuccessCallback is called after a run that returned nil.
+	SuccessCallback func(ctx context.Context, inv InvocationInfo)
+	// ErrorCallback is called after a run that returned an error or panicked.
+	ErrorCallback func(ctx context.Context, inv InvocationInfo, err error)
+	// SkipCallback is called when a run is skipped for drift. inv describes the skipped run: its trigger
+	// window, its expected time and, as StartedAt, the moment the skip was decided.
+	SkipCallback func(ctx context.Context, inv InvocationInfo)
+	// SuspendCallback is called when a task is suspended; see WithSuspendCallback. inv describes the run that
+	// failed last.
+	SuspendCallback func(ctx context.Context, inv InvocationInfo, err error)
 	// RemovedCallback is called when a task is removed or replaced and will therefore never run again.
 	RemovedCallback func(ctx context.Context)
 )
@@ -134,6 +137,9 @@ type SchedulingOptions struct {
 
 	// Timeout overrides the scheduler's task timeout for this task; nil inherits it.
 	Timeout *time.Duration
+
+	// Tags are labels fixed at registration, such as a tenant ID; see WithTags.
+	Tags map[string]string
 
 	// Priority ranks this task's runs while they wait for a free slot (default 0, higher runs first).
 	Priority int
@@ -215,6 +221,15 @@ func WithTimeout(d time.Duration) SchedulingOption {
 	}
 }
 
+// WithTags labels the task with key-value pairs, such as a tenant or customer ID. The tags are copied at
+// registration and are visible to the task and its callbacks (Invocation.Tag), in TaskInfo, and to the
+// state store (TaskState.Tags and InvocationRecord.Tags). A task that replaces another brings its own tags.
+func WithTags(tags map[string]string) SchedulingOption {
+	return func(o *SchedulingOptions) {
+		o.Tags = maps.Clone(tags)
+	}
+}
+
 // WithPriority sets the priority of this task's runs when they wait for a free slot because the scheduler
 // was created with WithMaxConcurrentRuns (default 0, higher starts first, negative values are allowed).
 // To keep low-priority tasks from starving, each consecutive run skipped for drift raises the task's
@@ -268,12 +283,9 @@ type Scheduler interface {
 	Stop(ctx context.Context) error
 }
 
-// TriggerMetadata describes a run. Its trigger window [TriggerWindowStart, TriggerWindowEnd) starts where
-// the task's last successful window ended and lies on the schedule's grid. A window normally spans one
-// step of the schedule, but after a run was skipped for drift or failed it spans several steps, so do not
-// assume TriggerWindowEnd - TriggerWindowStart equals the interval. A task that keeps failing receives an
-// ever larger window until a run succeeds; a backfilling task instead receives the same window again.
-type TriggerMetadata struct {
+// unitMeta is the main loop's record of a unit's current window and history. Tasks and callbacks see it
+// through an Invocation.
+type unitMeta struct {
 	ExpectedTriggerTime time.Time
 	ActualTriggerTime   time.Time
 
@@ -357,10 +369,9 @@ type TaskInfo struct {
 	// passed). It is zero while the scheduler is not running, while a run executes and when the task's
 	// schedule failed.
 	NextRunTime time.Time
-	// WindowStart and WindowEnd are the trigger window of the upcoming run while the task is waiting,
+	// Window is the trigger window of the upcoming run while the task is waiting,
 	// and of the executing run while Running is true.
-	WindowStart time.Time
-	WindowEnd   time.Time
+	Window Window
 
 	LastRunTime           time.Time
 	LastSuccessfulRunTime time.Time
@@ -378,6 +389,8 @@ type TaskInfo struct {
 	Queued bool
 	// Priority is the task's priority (see WithPriority).
 	Priority int
+	// Tags are the task's tags (see WithTags). It is a copy: changing it does not affect the scheduler.
+	Tags map[string]string
 	// Suspended reports that the task was suspended after too many consecutive failures and is not
 	// scheduled until it is registered again (see WithMaxConsecutiveFailures).
 	Suspended bool
@@ -390,8 +403,8 @@ func (su *schedulingUnit) publish() {
 	info := TaskInfo{
 		ID:              su.ID(),
 		NextRunTime:     su.nextRun,
-		WindowStart:     m.TriggerWindowStart,
-		WindowEnd:       m.TriggerWindowEnd,
+		Window:          Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd},
+		Tags:            su.options.Tags,
 		Count:           m.Count,
 		SuccessfulCount: m.SuccessfulCount,
 		ErrorCount:      m.ErrorCount,
@@ -416,17 +429,19 @@ func (su *schedulingUnit) publish() {
 // runResult is sent by a task goroutine to the main loop, the sole owner of
 // per-task mutable state, when a run has finished.
 type runResult struct {
-	unit     *schedulingUnit
-	start    time.Time
-	finished time.Time
-	err      error
+	unit        *schedulingUnit
+	inv         *Invocation
+	annotations map[string]string
+	start       time.Time
+	finished    time.Time
+	err         error
 }
 
 type schedulingUnit struct {
 	task     Task
 	schedule Schedule
 
-	meta    *TriggerMetadata
+	meta    *unitMeta
 	options SchedulingOptions
 
 	// coveredUntil is the end of the last executed window; every new window starts here.
@@ -533,7 +548,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 		task:     task,
 		schedule: schedule,
 		options:  opts,
-		meta:     &TriggerMetadata{},
+		meta:     &unitMeta{},
 
 		onSuccess: opts.OnSuccess,
 		onError:   opts.OnError,
@@ -741,9 +756,9 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 
 	su.consecutiveSkips++
 
-	// Copy the skipped run's metadata before scheduleWindow overwrites it with the merged window.
-	skippedMeta := *su.meta
-	skippedMeta.ActualTriggerTime = now
+	// Describe the skipped run before scheduleWindow overwrites the unit's window with the merged one.
+	inv := s.newInvocation(su, now)
+	inv.seal()
 	if su.onSkip != nil {
 		f := *su.onSkip
 		ctx, cancel := context.WithCancel(s.currentCtx())
@@ -751,10 +766,10 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 		go func() {
 			defer s.wg.Done()
 			defer cancel()
-			f(ctx, skippedMeta)
+			f(ctx, inv)
 		}()
 	}
-	s.record(su, RunRecord{Outcome: RunSkipped, SkippedAt: now})
+	s.record(su, InvocationRecord{Outcome: Skipped, SkippedAt: now})
 	skippedEnd := su.meta.TriggerWindowEnd
 	s.scheduleWindow(su, &skippedEnd)
 }
@@ -821,8 +836,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 
 	su.consecutiveSkips = 0
 	s.running++
-	su.meta.ActualTriggerTime = now
-	metaCopy := *su.meta
+	inv := s.newInvocation(su, now)
 	su.running = true
 	su.nextRun = time.Time{}
 	su.publish()
@@ -848,8 +862,10 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 					err = &PanicError{Value: r, Stack: debug.Stack()}
 				}
 			}()
-			err = taskUnit.task(taskCtx, metaCopy)
+			err = taskUnit.task(taskCtx, inv)
 		}()
+		// From here the invocation is read-only: callbacks cannot annotate it.
+		annotations := inv.seal()
 
 		finished := time.Now()
 
@@ -862,20 +878,20 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 			logEvent.Msg("Task execution failed")
 			if taskUnit.onError != nil {
 				f := *taskUnit.onError
-				f(ctx, err)
+				f(ctx, inv, err)
 			}
 		} else {
 			s.logger.Debug().Str("task", taskUnit.ID()).Str("finished_time", finished.Format(time.RFC3339)).Str("start_time", now.Format(time.RFC3339)).Str("duration", finished.Sub(now).String()).Msgf("Task finished successfully")
 			if taskUnit.onSuccess != nil {
 				f := *taskUnit.onSuccess
-				f(ctx)
+				f(ctx, inv)
 			}
 		}
 
 		select {
 		case <-schedCtx.Done():
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Scheduler context done, not reporting run result.")
-		case s.doneCh <- runResult{unit: taskUnit, start: now, finished: finished, err: err}:
+		case s.doneCh <- runResult{unit: taskUnit, inv: inv, annotations: annotations, start: now, finished: finished, err: err}:
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Run result sent to main loop.")
 		}
 	}(su)
@@ -883,7 +899,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 
 // handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
 // suspend stops scheduling a unit that failed too often and reports it to the suspend callback.
-func (s *internalScheduler) suspend(su *schedulingUnit, err error) {
+func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
 	s.logger.Error().Err(err).Str("task", su.ID()).Int("failures", su.consecutiveFailures).Msg("Task suspended after too many consecutive failures; register it again to resume")
 	su.suspended = true
 	su.nextRun = time.Time{}
@@ -893,13 +909,12 @@ func (s *internalScheduler) suspend(su *schedulingUnit, err error) {
 		return
 	}
 	f := s.onSuspend
-	meta := *su.meta
 	ctx, cancel := context.WithCancel(s.currentCtx())
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
-		f(ctx, su.ID(), meta, err)
+		f(ctx, inv, err)
 	}()
 }
 
@@ -953,10 +968,11 @@ func timeOrZero(t *time.Time) time.Time {
 
 // record passes the unit's state and the record of a run or skip to the store. A failure is logged and
 // the unit carries on from memory.
-func (s *internalScheduler) record(su *schedulingUnit, run RunRecord) {
+func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 	m := su.meta
 	state := TaskState{
 		TaskID:                su.ID(),
+		Tags:                  maps.Clone(su.options.Tags),
 		CoveredUntil:          su.coveredUntil,
 		Count:                 m.Count,
 		SuccessfulCount:       m.SuccessfulCount,
@@ -969,8 +985,8 @@ func (s *internalScheduler) record(su *schedulingUnit, run RunRecord) {
 		state.LastError = m.LastError.Error()
 	}
 	run.TaskID = su.ID()
-	run.WindowStart = m.TriggerWindowStart
-	run.WindowEnd = m.TriggerWindowEnd
+	run.Tags = maps.Clone(su.options.Tags)
+	run.Window = Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd}
 	run.ExpectedTriggerTime = m.ExpectedTriggerTime
 
 	ctx, cancel := withOptionalTimeout(s.currentCtx(), s.scheduleTimeout)
@@ -1009,9 +1025,9 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Run result for overwritten or removed task, not rescheduling")
 		return
 	}
-	run := RunRecord{Outcome: RunSucceeded, Started: r.start, Finished: r.finished}
+	run := InvocationRecord{Outcome: Succeeded, Annotations: r.annotations, Started: r.start, Finished: r.finished}
 	if r.err != nil {
-		run.Outcome = RunFailed
+		run.Outcome = Failed
 		run.Error = r.err.Error()
 	}
 	s.record(su, run)
@@ -1020,7 +1036,7 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		return
 	}
 	if s.maxConsecutiveFailures > 0 && su.consecutiveFailures >= s.maxConsecutiveFailures {
-		s.suspend(su, r.err)
+		s.suspend(su, r.inv, r.err)
 		return
 	}
 	if su.backfilling {
@@ -1288,10 +1304,17 @@ func (s *internalScheduler) beginStop() (<-chan struct{}, error) {
 	return drained, nil
 }
 
+// snapshot returns the unit's latest published info with its own copy of the tags.
+func snapshot(su *schedulingUnit) TaskInfo {
+	info := *su.info.Load()
+	info.Tags = maps.Clone(info.Tags)
+	return info
+}
+
 func (s *internalScheduler) ScheduledTasks() []TaskInfo {
 	infos := make([]TaskInfo, 0)
 	s.tasks.Range(func(key, value interface{}) bool {
-		infos = append(infos, *value.(*schedulingUnit).info.Load())
+		infos = append(infos, snapshot(value.(*schedulingUnit)))
 		return true
 	})
 	sort.Slice(infos, func(i, j int) bool { return infos[i].ID < infos[j].ID })
@@ -1303,7 +1326,7 @@ func (s *internalScheduler) Task(id string) (TaskInfo, bool) {
 	if !ok {
 		return TaskInfo{}, false
 	}
-	return *value.(*schedulingUnit).info.Load(), true
+	return snapshot(value.(*schedulingUnit)), true
 }
 
 func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {

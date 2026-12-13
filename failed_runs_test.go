@@ -27,12 +27,12 @@ type windowLog struct {
 
 func newWindowLog() *windowLog { return &windowLog{t0: time.Now()} }
 
-func (w *windowLog) add(m s.TriggerMetadata) {
+func (w *windowLog) add(inv s.InvocationInfo) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.rs = append(w.rs, windowRun{
-		start: m.TriggerWindowStart.Sub(w.t0),
-		end:   m.TriggerWindowEnd.Sub(w.t0),
+		start: inv.Window().Start.Sub(w.t0),
+		end:   inv.Window().End.Sub(w.t0),
 		at:    time.Since(w.t0),
 	})
 }
@@ -48,8 +48,8 @@ func sec(n float64) time.Duration { return time.Duration(n * float64(time.Second
 // failFirst returns a task that fails its first n runs and records every run's window.
 func failFirst(w *windowLog, n int, action func(ctx context.Context)) s.Task {
 	var calls atomic.Int32
-	return func(ctx context.Context, m s.TriggerMetadata) error {
-		w.add(m)
+	return func(ctx context.Context, inv *s.Invocation) error {
+		w.add(inv)
 		if int(calls.Add(1)) <= n {
 			if action != nil {
 				action(ctx)
@@ -99,8 +99,8 @@ func TestPanickingRunLeavesWindowOpen(t *testing.T) {
 		w := newWindowLog()
 		var first atomic.Bool
 		sch := start(t)
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
-			w.add(m)
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
+			w.add(inv)
 			if first.CompareAndSwap(false, true) {
 				panic("boom")
 			}
@@ -135,7 +135,7 @@ func TestFailureFollowedByDrift(t *testing.T) {
 		var skips skipRecord
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		var gateRuns atomic.Int32
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
 			if gateRuns.Add(1) == 1 {
 				time.Sleep(12 * time.Second)
 			}
@@ -147,8 +147,8 @@ func TestFailureFollowedByDrift(t *testing.T) {
 		synctest.Wait()
 		got := skips.get()
 		if assert.Len(t, got, 1) {
-			assert.Equal(t, r.t0, got[0].TriggerWindowStart)
-			assert.Equal(t, r.t0.Add(20*time.Second), got[0].TriggerWindowEnd)
+			assert.Equal(t, r.t0, got[0].Window.Start)
+			assert.Equal(t, r.t0.Add(20*time.Second), got[0].Window.End)
 		}
 		runs := w.runs()
 		if assert.Len(t, runs, 2) {
@@ -164,8 +164,8 @@ func TestRunCutOffByStopIsCoveredAgain(t *testing.T) {
 		w := newWindowLog()
 		sch := start(t)
 		var first atomic.Bool
-		mustRegister(t, sch, func(ctx context.Context, m s.TriggerMetadata) error {
-			w.add(m)
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
+			w.add(inv)
 			if first.CompareAndSwap(false, true) {
 				<-ctx.Done()
 				return ctx.Err()

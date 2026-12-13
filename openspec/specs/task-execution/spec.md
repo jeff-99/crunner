@@ -6,13 +6,6 @@ Defines how a scheduled task is executed: trigger windows and metadata, backfill
 
 ## Requirements
 
-### Requirement: Trigger metadata
-Each task invocation SHALL receive a context and a snapshot of its trigger metadata: expected and actual trigger time, trigger window start and end, last run, last successful and last errored run times, run counts and the last error.
-
-#### Scenario: Task receives its window
-- **WHEN** a task is invoked
-- **THEN** the metadata contains the window start and end that this run covers
-
 ### Requirement: Trigger windows
 The windows of a task SHALL be contiguous and non-overlapping: each window SHALL start exactly at the end of the task's previous successful window, and its end SHALL be a point of the schedule's sequence computed from the previous window's end, independent of when runs actually started or finished. The first window SHALL start at the task's restored covered-until point when the state store holds state for it; otherwise when the task is first scheduled — at registration on a running scheduler, at Start for a task registered while the scheduler was idle — or at NotBefore when backfilling. A window normally spans one step of the schedule; after a run is skipped for drift or a caught-up task's run fails, the next window spans several steps (see Drift skipping and Failed runs leave their window open). Window starts and ends SHALL always be points of the schedule's sequence, except a restored covered-until point, which is whatever the previous run saved.
 

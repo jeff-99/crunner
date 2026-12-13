@@ -13,11 +13,11 @@ A scheduler SHALL use a state store. By default it SHALL use an in-memory store 
 - **THEN** the task's progress is saved in memory and no run log is kept
 
 ### Requirement: Saved task state
-A task's saved state SHALL contain its covered-until point (the start of its next window), its run, success and error counts, its last run, last successful run and last errored run times, and the text of its last error. State SHALL be keyed by task ID.
+A task's saved state SHALL contain its covered-until point (the start of its next window), its tags, its run, success and error counts, its last run, last successful run and last errored run times, and the text of its last error. State SHALL be keyed by task ID.
 
 #### Scenario: State after a failure
-- **WHEN** an interval task of 10 seconds succeeds for window [0s, 10s) and fails for window [10s, 20s)
-- **THEN** its saved state has covered-until 10s, count 2, success count 1, error count 1, and the failure's error text
+- **WHEN** an interval task of 10 seconds with tag `tenant_id=t1` succeeds for window [0s, 10s) and fails for window [10s, 20s)
+- **THEN** its saved state has covered-until 10s, tag `tenant_id=t1`, count 2, success count 1, error count 1, and the failure's error text
 
 ### Requirement: Restoring state on first schedule
 When a task is first scheduled — at registration on a running scheduler, or at Start for a task that has not been scheduled before in this process — the scheduler SHALL load its saved state before computing its first window. Restored counts, run times and last error SHALL be visible in the task's snapshot from then on. A task that was already scheduled in this process SHALL continue from memory when the scheduler is stopped and started again.
@@ -88,12 +88,16 @@ After each run of a registered task, and after each run skipped for drift, the s
 - **WHEN** a task is removed while its run executes and the run then finishes
 - **THEN** no state or record is passed to the store for that run
 
-### Requirement: Run record contents
-A run record SHALL contain the task ID, the window start and end, the expected trigger time, the outcome (success, error or skipped), the error text for errors, and the start and finish times of an executed run or the time a skip was decided.
+### Requirement: Invocation record contents
+An invocation record SHALL contain the task ID, the task's tags, the window start and end, the expected trigger time, the outcome (success, error or skipped), the error text for errors, the annotations made during the invocation, and the start and finish times of an executed invocation or the time a skip was decided.
 
 #### Scenario: Error record
-- **WHEN** a task's run for window [0s, 10s) starts at 10s and fails at 12s with error "boom"
-- **THEN** its run record has window [0s, 10s), expected trigger time 10s, outcome error, error text "boom", start 10s and finish 12s
+- **WHEN** a task with tag `tenant_id=t1`, invoked for window [0s, 10s), starts at 10s, annotates `export_id=x-123` and fails at 12s with error "boom"
+- **THEN** its invocation record has tag `tenant_id=t1`, window [0s, 10s), expected trigger time 10s, outcome error, error text "boom", annotation `export_id=x-123`, start 10s and finish 12s
+
+#### Scenario: Skip record has no annotations
+- **WHEN** an invocation is skipped for drift
+- **THEN** its invocation record has outcome skipped, the task's tags and no annotations
 
 ### Requirement: Failed save
 When the store fails to record a run or skip, the scheduler SHALL log the error and keep scheduling the task from its in-memory state.
