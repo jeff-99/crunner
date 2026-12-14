@@ -27,4 +27,4 @@
 - `store.go`: no change. Completion is derived from saved state (`Count`, `CoveredUntil`) and the options, so no field or schema is added.
 - API: additive `WithMaxRuns`, `WithCompletedCallback`, `CompletedCallback`, `CompletionReason`.
 - Docs: `docs/windows-skips-and-backfill.md` gains a section on limits.
-- Dependencies: none. Shares the "complete a task without deleting its history" helper and the completed callback with `add-one-time-schedule`; whichever lands second reuses them.
+- Dependencies: none. Shares the "complete a task without deleting its history" helper and the completed callback with `add-one-time-schedule`; `add-one-time-schedule` builds on this change and adds the completion reason `CompletedScheduleExhausted`, so this one lands first.
