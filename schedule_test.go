@@ -113,11 +113,11 @@ func TestCronTaskFirstTriggerWindowHonoursLocation(t *testing.T) {
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error {
+			func(ctx context.Context, inv *s.Invocation) error {
 				mu.Lock()
 				defer mu.Unlock()
 				runs++
-				windowEnd = meta.TriggerWindowEnd
+				windowEnd = inv.Window().End
 				return nil
 			},
 			schedule,

@@ -29,7 +29,7 @@ func TestGeneratedIDIsStable(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := New().(*internalScheduler)
-			assert.NoError(t, s.RegisterTask(func(context.Context, TriggerMetadata) error { return nil }, WithIntervalSchedule(time.Second), opts...))
+			assert.NoError(t, s.RegisterTask(func(context.Context, *Invocation) error { return nil }, WithIntervalSchedule(time.Second), opts...))
 
 			keys := storedKeys(s)
 			if assert.Len(t, keys, 1) {
@@ -39,7 +39,7 @@ func TestGeneratedIDIsStable(t *testing.T) {
 				assert.Equal(t, keys[0], su.ID())
 				assert.Equal(t, su.ID(), su.ID(), "ID must not change between calls")
 
-				assert.NoError(t, s.RemoveTask(keys[0]))
+				assert.NoError(t, s.RemoveTask(context.Background(), keys[0]))
 				assert.Empty(t, s.ScheduledTasks())
 			}
 		})

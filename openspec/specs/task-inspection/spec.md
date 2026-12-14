@@ -18,7 +18,7 @@ The scheduler SHALL return a snapshot of a registered task by ID, and report whe
 - **THEN** a zero snapshot is returned and the found flag is false
 
 ### Requirement: Task snapshot contents
-A task snapshot SHALL contain the task ID, the next scheduled run time, the trigger window start and end, the last run, last successful run and last errored run times, the run, success and error counts, the last error, and whether a run is currently in progress. The window SHALL be the window of the upcoming run while the task is waiting, and the window of the executing run while a run is in progress. Times that do not apply SHALL be zero.
+A task snapshot SHALL contain the task ID, the next scheduled run time, the trigger window start and end, the last run, last successful run and last errored run times, the run, success and error counts, the last error, the task's priority, whether a run is waiting in the ready queue, and whether a run is currently in progress. The window SHALL be the window of the upcoming run while the task is waiting or queued, and the window of the executing run while a run is in progress. While a run is queued, the next run time SHALL be its expected trigger time. Times that do not apply SHALL be zero.
 
 #### Scenario: After a successful run
 - **WHEN** a task has run once successfully and is scheduled again
@@ -43,6 +43,14 @@ A task snapshot SHALL contain the task ID, the next scheduled run time, the trig
 #### Scenario: Schedule error
 - **WHEN** a task's schedule returns an error and the task is inspected
 - **THEN** its snapshot reports no next run time
+
+#### Scenario: Queued run
+- **WHEN** a task with priority 4 is inspected while its run for window [10s, 20s) waits in the ready queue
+- **THEN** its snapshot reports priority 4, a queued run, no run in progress, window [10s, 20s) and 20s as next run time
+
+#### Scenario: After Stop with a queued run
+- **WHEN** a scheduler is stopped while a task's run is queued and the task is inspected
+- **THEN** its snapshot reports no queued run and no next run time
 
 ### Requirement: Listing in a stable order
 The scheduler SHALL return the snapshots of all registered tasks ordered by task ID, including tasks whose IDs were generated at registration.
