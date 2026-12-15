@@ -259,7 +259,31 @@ Example: interval 10s, runs take 15s, MaxDrift 1s, backfill from t=0, 100s obser
 If the work per window is not reliably shorter than the interval, either do not enable backfill (you get
 bounded skip-and-merge instead), make the work cheaper, or lengthen the interval.
 
-## 8. Observability
+## 8. Run limits
+
+`WithNotAfter` and `WithMaxRuns` end a task. A task that reaches either limit **completes**: it is no
+longer scheduled and is dropped from the scheduler (it disappears from `ScheduledTasks`), so tasks that are
+created without end do not pile up. Completion keeps the task's saved state and run log; only `RemoveTask`
+deletes them. The removed callback is not called; `WithCompletedCallback` is, once, with a `TaskInfo`
+snapshot and the reason (`CompletedMaxRuns` or `CompletedNotAfter`). A host that wants the history gone
+calls `StateStore.Delete` from that callback.
+
+- **NotAfter** compares against the window end, inclusive: a run whose window ends exactly at NotAfter
+  still runs, the first window that ends after it completes the task. It also bounds backfill. A run that
+  has started is never cancelled.
+- **The tail of a merged window is dropped.** After a skip, a failure or an outage, the next window is
+  merged forward and ends at the schedule's next point after now. If that point lies after NotAfter the
+  task completes, and the part of the window before NotAfter is not run. Do not combine NotAfter with
+  MaxDrift-based skipping if that loss is not acceptable; use backfill, which is never skipped.
+- **MaxRuns** is the lifetime run count, the persisted `Count`, so a restart does not hand a task another
+  N runs. Successful and failed runs count (including each backfill retry of the same window, so one bad
+  window can use up the budget); runs skipped for drift do not.
+- **Registering a completed ID again completes it again**, from the saved state and without a run, for as
+  long as the state and the options still reach a limit. The completed callback therefore fires again
+  after every restart and must be idempotent. Raising `WithMaxRuns` or `WithNotAfter` on re-registration
+  continues the task from its saved state.
+
+## 9. Observability
 
 | Question | Where to look |
 |---|---|
@@ -274,11 +298,10 @@ Known gaps (current behaviour, not guarantees):
 - There is no metric for how far a backfilling task trails the present, so a backfill that is not converging
   looks healthy on the drift histogram.
 - One skip record covers any number of missed grid points; the count is not recorded.
-- `WithNotAfter` is validated at registration but has no effect on scheduling yet.
 - A downtime skip and an overlap skip share the same `skipped` outcome and cannot be told apart other than
   by the size of `skipped_at - expected_at`.
 
-## 9. Verified timelines
+## 10. Verified timelines
 
 These were run against the scheduler with a fake clock (`testing/synctest`), restarting with a shared store.
 
