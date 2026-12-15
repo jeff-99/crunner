@@ -137,6 +137,8 @@ const (
 	CompletedMaxRuns CompletionReason = iota
 	// CompletedNotAfter means the task's next window would end after its NotAfter time (see WithNotAfter).
 	CompletedNotAfter
+	// CompletedScheduleExhausted means the task's schedule returned ErrNoMoreRuns, for example At.
+	CompletedScheduleExhausted
 )
 
 func (r CompletionReason) String() string {
@@ -145,6 +147,8 @@ func (r CompletionReason) String() string {
 		return "max runs"
 	case CompletedNotAfter:
 		return "not after"
+	case CompletedScheduleExhausted:
+		return "schedule exhausted"
 	}
 	return fmt.Sprintf("CompletionReason(%d)", int(r))
 }
@@ -724,12 +728,22 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 			triggerWindowEnd = next
 		}
 	}
+	if errors.Is(err, ErrNoMoreRuns) {
+		s.logger.Debug().Str("task", su.ID()).Msg("Schedule has no more runs")
+		s.complete(su, CompletedScheduleExhausted)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Str("task", su.ID()).Time("windowStart", triggerWindowStart).Msg("Failed to get next run time from schedule")
 		s.tel.recordScheduleFailure(schedCtx, su.ID(), err)
 		su.nextRun = time.Time{}
 		su.publish()
 		return
+	}
+
+	// A schedule that returned a time before the window start (a past one-time schedule) gets an empty window.
+	if triggerWindowEnd.Before(triggerWindowStart) {
+		triggerWindowStart = triggerWindowEnd
 	}
 
 	if su.options.NotAfter != nil && triggerWindowEnd.After(*su.options.NotAfter) {

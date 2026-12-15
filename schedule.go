@@ -2,6 +2,7 @@ package crunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -18,6 +19,18 @@ import (
 type Schedule interface {
 	Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error)
 }
+
+// ErrNoMoreRuns is returned by a Schedule's Next to signal that it has no further runs. The scheduler
+// treats it as normal completion, not as a failure: the task stops and is dropped from the scheduler, its
+// saved state and run log are kept, and its completed callback is called with CompletedScheduleExhausted
+// (see WithCompletedCallback). Any other error from Next is logged and leaves the task registered but not
+// scheduled.
+//
+// The task completes only after its last window has run or been skipped. A schedule is asked again after
+// a run that failed or was skipped for drift, so return ErrNoMoreRuns once the reference time shows that
+// the last window was reached; a window that did not succeed is not covered and runs again after a
+// restart or re-registration.
+var ErrNoMoreRuns = errors.New("schedule has no more runs")
 
 type cronSchedule struct {
 	Spec     string
@@ -102,4 +115,36 @@ func (i intervalSchedule) validate() error {
 // interval for the first window.
 func WithIntervalSchedule(interval time.Duration) intervalSchedule {
 	return intervalSchedule{Interval: interval}
+}
+
+type oneTimeSchedule struct {
+	at time.Time
+}
+
+func (o oneTimeSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
+	if lastRun != nil && !lastRun.Before(o.at) {
+		return time.Time{}, ErrNoMoreRuns
+	}
+	return o.at, nil
+}
+
+func (o oneTimeSchedule) validate() error {
+	if o.at.IsZero() {
+		return fmt.Errorf("one-time schedule needs a time, got the zero time")
+	}
+	return nil
+}
+
+// At returns a schedule that triggers exactly once, at t. The single run's window is [registration time, t),
+// or [NotBefore, t) with backfill. A t that has already passed fires immediately and is subject to MaxDrift
+// like any late run: within it, the run has an empty window [t, t) (without backfill); beyond it, the run is
+// skipped and the skip callback is called. The task then completes (see ErrNoMoreRuns).
+//
+// The schedule is exhausted once the window ending at t is covered, so a task that succeeded completes
+// again without a run when it is registered again, for example after a restart. A run that failed, or that
+// was skipped, does not cover its window: it is not retried in the process, but runs again after a restart
+// or re-registration. Registering At(t2) with t2 after t under the same ID runs a window [t, t2).
+// A zero t is rejected at registration with ErrInvalidSchedule.
+func At(t time.Time) Schedule {
+	return oneTimeSchedule{at: t}
 }

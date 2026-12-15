@@ -283,6 +283,25 @@ calls `StateStore.Delete` from that callback.
   after every restart and must be idempotent. Raising `WithMaxRuns` or `WithNotAfter` on re-registration
   continues the task from its saved state.
 
+### One-time schedules and `ErrNoMoreRuns`
+
+`At(t)` runs a task exactly once, at `t`. Any schedule can end a task by returning `ErrNoMoreRuns` from
+`Next`; the scheduler then completes the task as described above, with reason `CompletedScheduleExhausted`,
+and logs no error. Any other error from `Next` is logged and leaves the task registered but not scheduled.
+
+- **Window.** [registration time, `t`) without backfill, [`NotBefore`, `t`) with it. A `t` that has already
+  passed fires at once and is subject to MaxDrift like any late run: within it the run has an empty window
+  [`t`, `t`) (use backfill with `NotBefore` for a real range); beyond it the run is skipped, the skip
+  callback is called, and the task completes.
+- **Exhausted when covered.** `At(t)` is exhausted once the reference time (the covered-until point or a
+  previous window end) is not before `t`. A successful run covers its window, so registering the same task
+  again, for example after a restart, completes it again without a run.
+- **Failure.** A failed run is recorded but does not cover its window, and a one-time schedule has no next
+  window to merge it into, so the task completes without a retry in the process. The window is still
+  uncovered, so it runs again after a restart or re-registration. The same holds for a skipped run: set a
+  large MaxDrift for "run whenever possible".
+- **Later time.** Registering `At(t2)` with `t2` after `t` under the same ID runs the window [`t`, `t2`).
+
 ## 9. Observability
 
 | Question | Where to look |

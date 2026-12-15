@@ -134,3 +134,30 @@ func TestCronTaskFirstTriggerWindowHonoursLocation(t *testing.T) {
 		assert.True(t, start.Add(14*time.Hour).Equal(windowEnd), "window end %s, want 14:00Z (09:00 New York)", windowEnd)
 	})
 }
+
+func TestOneTimeScheduleNext(t *testing.T) {
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	schedule := s.At(at)
+	start := at.Add(-time.Hour)
+	before, same, after := at.Add(-time.Minute), at, at.Add(time.Minute)
+
+	next, err := schedule.Next(context.Background(), start, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, at, next)
+
+	next, err = schedule.Next(context.Background(), start, &before)
+	assert.NoError(t, err)
+	assert.Equal(t, at, next)
+
+	for _, ref := range []time.Time{same, after} {
+		_, err = schedule.Next(context.Background(), start, &ref)
+		assert.ErrorIs(t, err, s.ErrNoMoreRuns)
+	}
+}
+
+func TestOneTimeScheduleZeroTimeIsRejected(t *testing.T) {
+	sch := s.New()
+	err := sch.RegisterTask(func(context.Context, *s.Invocation) error { return nil }, s.At(time.Time{}))
+	assert.ErrorIs(t, err, s.ErrInvalidSchedule)
+	assert.Empty(t, sch.ScheduledTasks())
+}
