@@ -38,11 +38,16 @@ const (
 	Skipped
 )
 
-// InvocationRecord describes one finished or skipped invocation. A store may write it to a log.
+// InvocationRecord describes one executed attempt or one invocation skipped for drift. A store may write
+// it to a log.
 type InvocationRecord struct {
 	TaskID string
 	Tags   map[string]string
-	Window Window
+	// InvocationID is shared by all attempts of an invocation and Attempt numbers them from 1. A skipped
+	// invocation is attempt 1.
+	InvocationID string
+	Attempt      int
+	Window       Window
 	// ExpectedTriggerTime is when the invocation was due: the end of its window.
 	ExpectedTriggerTime time.Time
 	Outcome             Outcome

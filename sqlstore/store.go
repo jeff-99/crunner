@@ -130,8 +130,8 @@ func (s *Store) buildQueries() {
 		s.stateTable(), p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11))
 	s.insertStateSQL = fmt.Sprintf("INSERT INTO %s (tags, covered_until, run_count, success_count, error_count, last_run_at, last_success_at, last_error_at, last_error, updated_at, task_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
 		s.stateTable(), p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11))
-	s.insertInvocationSQL = fmt.Sprintf("INSERT INTO %s (task_id, tags, window_start, window_end, expected_at, outcome, error, annotations, started_at, finished_at, skipped_at, recorded_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-		s.invocationsTable(), p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12))
+	s.insertInvocationSQL = fmt.Sprintf("INSERT INTO %s (task_id, tags, window_start, window_end, expected_at, outcome, error, annotations, started_at, finished_at, skipped_at, recorded_at, invocation_id, attempt) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+		s.invocationsTable(), p(1), p(2), p(3), p(4), p(5), p(6), p(7), p(8), p(9), p(10), p(11), p(12), p(13), p(14))
 	s.deleteSQL = fmt.Sprintf("DELETE FROM %s WHERE task_id = %s", s.stateTable(), p(1))
 }
 
@@ -238,7 +238,7 @@ func (s *Store) Record(ctx context.Context, state crunner.TaskState, inv crunner
 			return fmt.Errorf("sqlstore: record %q: annotations: %w", state.TaskID, err)
 		}
 		_, err = tx.ExecContext(ctx, s.insertInvocationSQL, state.TaskID, invTags, enc(inv.Window.Start), enc(inv.Window.End), enc(inv.ExpectedTriggerTime),
-			outcomeText(inv.Outcome), nullable(inv.Error), annotations, enc(inv.Started), enc(inv.Finished), enc(inv.SkippedAt), now)
+			outcomeText(inv.Outcome), nullable(inv.Error), annotations, enc(inv.Started), enc(inv.Finished), enc(inv.SkippedAt), now, nullable(inv.InvocationID), max(inv.Attempt, 1))
 		if err != nil {
 			return fmt.Errorf("sqlstore: record %q: invocation: %w", state.TaskID, err)
 		}

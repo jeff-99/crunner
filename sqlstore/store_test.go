@@ -259,7 +259,7 @@ func appliedVersions(t *testing.T, db *sql.DB, table string) []int {
 func TestFreshDatabaseGetsTheWholeSchema(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		_, db := newStore(t, fx)
-		assert.Equal(t, []int{1}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
 		count(t, db, "crunner_task_state")
 		count(t, db, "crunner_invocations")
 	})
@@ -276,16 +276,16 @@ func TestExistingSchemaIsKept(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, 7, got.Count)
-		assert.Equal(t, []int{1}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
-// withExtraMigration adds a second migration for the duration of a test.
+// withExtraMigration adds a migration after the library's own for the duration of a test.
 func withExtraMigration(t *testing.T) {
 	t.Helper()
 	saved := migrations
 	migrations = append(append([]migration(nil), migrations...), migration{
-		version: 2,
+		version: 3,
 		statements: func(d Dialect, prefix string) []string {
 			return []string{fmt.Sprintf("CREATE TABLE %sextra (x %s NOT NULL PRIMARY KEY)", prefix, d.keyType)}
 		},
@@ -301,7 +301,7 @@ func TestPendingMigrationIsApplied(t *testing.T) {
 		withExtraMigration(t)
 		upgraded, err := New(context.Background(), db, fx.dialect)
 		require.NoError(t, err)
-		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 		count(t, db, "crunner_extra")
 		got, found, err := upgraded.Load(context.Background(), "t")
 		require.NoError(t, err)
@@ -321,7 +321,7 @@ func TestSchemaFromANewerVersionIsRefused(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, store)
 		assert.Contains(t, err.Error(), "newer version")
-		assert.Equal(t, []int{1, 99}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 99}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
@@ -341,7 +341,7 @@ func TestConcurrentStartup(t *testing.T) {
 		for _, err := range errs {
 			assert.NoError(t, err)
 		}
-		assert.Equal(t, []int{1}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
@@ -372,4 +372,60 @@ func TestNilArguments(t *testing.T) {
 	_, err = New(context.Background(), &sql.DB{}, Dialect{})
 	assert.Error(t, err)
 	assert.False(t, errors.Is(err, context.Canceled))
+}
+
+func TestAttemptsGroupedByInvocation(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, fx fixture) {
+		store, db := newStore(t, fx)
+		for attempt := 1; attempt <= 3; attempt++ {
+			outcome := crunner.Failed
+			if attempt == 3 {
+				outcome = crunner.Succeeded
+			}
+			rec := crunner.InvocationRecord{TaskID: "t", InvocationID: "inv-1", Attempt: attempt, Outcome: outcome}
+			require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t"}, rec))
+		}
+		rows, err := db.Query("SELECT invocation_id, attempt FROM crunner_invocations ORDER BY attempt")
+		require.NoError(t, err)
+		defer rows.Close()
+		var attempts []int
+		for rows.Next() {
+			var id string
+			var attempt int
+			require.NoError(t, rows.Scan(&id, &attempt))
+			assert.Equal(t, "inv-1", id)
+			attempts = append(attempts, attempt)
+		}
+		require.NoError(t, rows.Err())
+		assert.Equal(t, []int{1, 2, 3}, attempts)
+	})
+}
+
+func TestExistingRowsAfterUpgrade(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, fx fixture) {
+		db := fx.open(t)
+		ctx := context.Background()
+		_, err := db.ExecContext(ctx, fx.dialect.createMigrationsTable("crunner_schema_migrations", fx.dialect.timeType))
+		require.NoError(t, err)
+		for _, stmt := range fx.dialect.migrationOneStatements("crunner_") {
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err)
+		}
+		insert := fmt.Sprintf("INSERT INTO crunner_schema_migrations (version, applied_at) VALUES (1, %s)", fx.dialect.placeholder(1))
+		_, err = db.ExecContext(ctx, insert, fx.dialect.encodeTime(time.Now()))
+		require.NoError(t, err)
+		p := fx.dialect.placeholder
+		_, err = db.ExecContext(ctx, fmt.Sprintf("INSERT INTO crunner_invocations (task_id, outcome, recorded_at) VALUES (%s, %s, %s)", p(1), p(2), p(3)),
+			"t", "succeeded", fx.dialect.encodeTime(time.Now()))
+		require.NoError(t, err)
+
+		_, err = New(ctx, db, fx.dialect)
+		require.NoError(t, err)
+		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		var id sql.NullString
+		var attempt int
+		require.NoError(t, db.QueryRow("SELECT invocation_id, attempt FROM crunner_invocations").Scan(&id, &attempt))
+		assert.False(t, id.Valid)
+		assert.Equal(t, 1, attempt)
+	})
 }

@@ -32,6 +32,10 @@ type Stats struct {
 type InvocationInfo interface {
 	// TaskID is the ID of the task.
 	TaskID() string
+	// ID identifies the invocation, the work for one window; it is shared by all its attempts.
+	ID() string
+	// Attempt is the number of this attempt within the invocation, starting at 1.
+	Attempt() int
 	// Window is the trigger window this invocation covers. It starts where the task's last successful window
 	// ended and normally spans one step of the schedule, but spans several after a skip for drift or a failure.
 	Window() Window
@@ -47,11 +51,15 @@ type InvocationInfo interface {
 	Stats() Stats
 }
 
-// Invocation is one execution of a task. A task receives it and can annotate it with what it did, for
-// example the ID of something it created elsewhere; the annotations reach the state store in the
-// InvocationRecord. Everything else about it is read-only.
+// Invocation is one attempt of an invocation, the work for one window, which has one or more attempts (see
+// WithRetry). A task receives it and can annotate the attempt with what it did, for example the ID of
+// something it created elsewhere; the annotations belong to this attempt only and reach the state store in
+// its InvocationRecord. Everything else about it is read-only, and its statistics are frozen for the whole
+// invocation.
 type Invocation struct {
 	taskID   string
+	id       string
+	attempt  int
 	window   Window
 	expected time.Time
 	started  time.Time
@@ -67,6 +75,8 @@ type Invocation struct {
 var _ InvocationInfo = (*Invocation)(nil)
 
 func (i *Invocation) TaskID() string        { return i.taskID }
+func (i *Invocation) ID() string            { return i.id }
+func (i *Invocation) Attempt() int          { return i.attempt }
 func (i *Invocation) Window() Window        { return i.window }
 func (i *Invocation) ExpectedAt() time.Time { return i.expected }
 func (i *Invocation) StartedAt() time.Time  { return i.started }
@@ -111,6 +121,8 @@ func (s *internalScheduler) newInvocation(su *schedulingUnit, started time.Time)
 	m := su.meta
 	return &Invocation{
 		taskID:   su.ID(),
+		id:       su.invocationID,
+		attempt:  su.attempt,
 		window:   Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd},
 		expected: m.ExpectedTriggerTime,
 		started:  started,

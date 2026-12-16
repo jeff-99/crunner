@@ -114,7 +114,9 @@ func WithStateStore(store StateStore) SchedulerOption {
 type (
 	// SuccessCallback is called after a run that returned nil.
 	SuccessCallback func(ctx context.Context, inv InvocationInfo)
-	// ErrorCallback is called after a run that returned an error or panicked.
+	// ErrorCallback is called after an invocation whose final attempt returned an error or panicked, with
+	// that error. It is not called for attempts that are retried. When a retry is dropped while waiting for a
+	// free slot, it is called asynchronously with the scheduler's context and the last executed attempt.
 	ErrorCallback func(ctx context.Context, inv InvocationInfo, err error)
 	// SkipCallback is called when a run is skipped for drift. inv describes the skipped run: its trigger
 	// window, its expected time and, as StartedAt, the moment the skip was decided.
@@ -176,6 +178,9 @@ type SchedulingOptions struct {
 
 	// Priority ranks this task's runs while they wait for a free slot (default 0, higher runs first).
 	Priority int
+
+	// Retry is the task's retry policy; nil means every invocation has exactly one attempt. See WithRetry.
+	Retry *RetryPolicy
 }
 
 type SchedulingOption func(*SchedulingOptions)
@@ -504,6 +509,9 @@ type runResult struct {
 	start       time.Time
 	finished    time.Time
 	err         error
+	// retry is set when the attempt failed and is retried at retryAt; the invocation is then not finished.
+	retry   bool
+	retryAt time.Time
 }
 
 type schedulingUnit struct {
@@ -538,6 +546,18 @@ type schedulingUnit struct {
 	restored bool
 	// retryPending makes the next timer of a backfilling unit fire after backfillRetryDelay.
 	retryPending bool
+
+	// invocationID and attempt identify the invocation in progress and its current attempt. retryable and
+	// retryDeadline are fixed when the invocation starts: a retry is allowed (the policy exists and the
+	// deadline could be computed) and must be due before the deadline unless the unit is backfilling.
+	// lastAttemptInv and lastAttemptErr describe the last executed attempt while a retry is pending.
+	// All are owned by the main loop.
+	invocationID   string
+	attempt        int
+	retryable      bool
+	retryDeadline  time.Time
+	lastAttemptInv *Invocation
+	lastAttemptErr error
 
 	// queued is true while the unit's due run waits in the ready queue and
 	// seq orders it among equals. consecutiveSkips counts runs skipped for drift since a run last started.
@@ -766,6 +786,8 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	su.meta.TriggerWindowEnd = triggerWindowEnd
 	su.meta.ExpectedTriggerTime = expectedTriggerTime
 
+	s.startInvocation(ctx, su)
+
 	fireAfter := expectedTriggerTime.Sub(now)
 
 	if su.backfilling && fireAfter < 0 {
@@ -787,10 +809,18 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 
 	s.logger.Debug().Str("task", su.ID()).Str("fireAfter", fireAfter.String()).Time("expectedTriggerTime", expectedTriggerTime).Time("now", now).Bool("backfilling", su.backfilling).Time("windowStart", triggerWindowStart).Time("windowEnd", triggerWindowEnd).Msg("Scheduling task timer")
 
+	s.armTimer(su, schedCtx, fireAfter)
+	su.nextRun = now.Add(fireAfter)
+	su.publish()
+}
+
+// armTimer replaces the unit's timer with one that queues the unit after fireAfter.
+func (s *internalScheduler) armTimer(su *schedulingUnit, schedCtx context.Context, fireAfter time.Duration) {
 	if su.timer != nil {
 		su.timer.Stop()
 	}
-	taskTimer := time.AfterFunc(fireAfter, func() {
+	expectedTriggerTime := su.meta.ExpectedTriggerTime
+	su.timer = time.AfterFunc(fireAfter, func() {
 		fireTime := time.Now()
 		if s.state.Load() != stateRunning {
 			s.logger.Trace().Str("task", su.ID()).Msg("Timer fired but scheduler not running.")
@@ -806,10 +836,37 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 			s.logger.Trace().Str("task", su.ID()).Msg("Task queued for execution")
 		}
 	})
+}
 
-	su.timer = taskTimer
-	su.nextRun = now.Add(fireAfter)
-	su.publish()
+// startInvocation begins a new invocation for the window just computed: a new ID, attempt 1 and, for a
+// task with a retry policy, the time its retries must be due before. A schedule error while computing it
+// means no retries for this invocation.
+func (s *internalScheduler) startInvocation(ctx context.Context, su *schedulingUnit) {
+	su.invocationID = rand.Text()
+	su.attempt = 1
+	su.retryable = false
+	su.retryDeadline = time.Time{}
+	su.lastAttemptInv = nil
+	su.lastAttemptErr = nil
+
+	if su.options.Retry == nil {
+		return
+	}
+	if su.backfilling {
+		su.retryable = true
+		return
+	}
+	end := su.meta.TriggerWindowEnd
+	nextTick, err := su.schedule.Next(ctx, su.meta.TriggerWindowStart, &end)
+	if err != nil {
+		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to compute the next scheduled time; the invocation is not retried")
+		return
+	}
+	su.retryable = true
+	su.retryDeadline = end.Add(su.options.MaxDrift)
+	if nextTick.Before(su.retryDeadline) {
+		su.retryDeadline = nextTick
+	}
 }
 
 // processTask handles a fired timer: a run that is already too late is skipped, any other run joins the
@@ -821,7 +878,7 @@ func (s *internalScheduler) processTask(su *schedulingUnit) {
 	}
 	now := time.Now()
 	if s.tooLate(su, now) {
-		s.skipRun(su, now)
+		s.dropLate(su, now)
 		return
 	}
 
@@ -838,6 +895,42 @@ func (s *internalScheduler) processTask(su *schedulingUnit) {
 // never too late.
 func (s *internalScheduler) tooLate(su *schedulingUnit, now time.Time) bool {
 	return !su.backfilling && now.Sub(su.meta.ExpectedTriggerTime) > su.options.MaxDrift
+}
+
+// dropLate handles a due run that is too late: an invocation's first attempt is skipped, a retry is
+// abandoned.
+func (s *internalScheduler) dropLate(su *schedulingUnit, now time.Time) {
+	if su.attempt > 1 {
+		s.abandonRetry(su)
+		return
+	}
+	s.skipRun(su, now)
+}
+
+// abandonRetry finalises an invocation whose retry waited in the queue too long: it is not executed, the
+// failure of its last executed attempt is the invocation's final outcome and its window is merged forward.
+// Nothing is recorded: the failed attempt already was.
+func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
+	inv, err := su.lastAttemptInv, su.lastAttemptErr
+	s.logger.Warn().Err(err).Str("task", su.ID()).Int("attempt", su.attempt).Msg("Retry dropped: it could not start within MaxDrift")
+
+	failedEnd := su.meta.TriggerWindowEnd
+	s.applyOutcome(su, inv.StartedAt(), err)
+	su.nextRun = time.Time{}
+	su.publish()
+
+	s.tel.recordAbandoned(s.currentCtx(), inv, err)
+	if su.onError != nil {
+		f := *su.onError
+		ctx, cancel := context.WithCancel(s.currentCtx())
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer cancel()
+			f(ctx, inv, err)
+		}()
+	}
+	s.advanceAfterFailure(su, inv, err, failedEnd)
 }
 
 // skipRun skips the unit's due run for drift: it is not executed, the skip callback is invoked
@@ -905,7 +998,7 @@ func (s *internalScheduler) dispatch() {
 			continue
 		}
 		if s.tooLate(su, now) {
-			s.skipRun(su, now)
+			s.dropLate(su, now)
 			continue
 		}
 		s.startRun(su, now)
@@ -931,6 +1024,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 	s.running++
 	inv := s.newInvocation(su, now)
 	ctx, span := s.tel.startRun(ctx, inv)
+	policy, retryable, backfilling, deadline := su.options.Retry, su.retryable, su.backfilling, su.retryDeadline
 	su.running = true
 	su.nextRun = time.Time{}
 	su.publish()
@@ -962,9 +1056,16 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 		annotations := inv.seal()
 
 		finished := time.Now()
-		s.tel.endRun(ctx, span, inv, annotations, finished, err)
+		var retryAt time.Time
+		var retry bool
+		if retryable && schedCtx.Err() == nil {
+			retryAt, retry = policy.retryAfter(inv.Attempt(), err, finished, backfilling, deadline)
+		}
+		s.tel.endRun(ctx, span, inv, annotations, finished, err, retryAt)
 
-		if err != nil {
+		if retry {
+			s.logger.Warn().Err(err).Str("task", taskUnit.ID()).Int("attempt", inv.Attempt()).Time("retryAt", retryAt).Msg("Task attempt failed; retrying")
+		} else if err != nil {
 			logEvent := s.logger.Error().Err(err).Str("task", taskUnit.ID())
 			var panicErr *PanicError
 			if errors.As(err, &panicErr) {
@@ -986,7 +1087,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 		select {
 		case <-schedCtx.Done():
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Scheduler context done, not reporting run result.")
-		case s.doneCh <- runResult{unit: taskUnit, inv: inv, annotations: annotations, start: now, finished: finished, err: err}:
+		case s.doneCh <- runResult{unit: taskUnit, inv: inv, annotations: annotations, start: now, finished: finished, err: err, retry: retry, retryAt: retryAt}:
 			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Run result sent to main loop.")
 		}
 	}(su)
@@ -1113,6 +1214,8 @@ func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 		state.LastError = m.LastError.Error()
 	}
 	run.TaskID = su.ID()
+	run.InvocationID = su.invocationID
+	run.Attempt = su.attempt
 	run.Tags = maps.Clone(su.options.Tags)
 	run.Window = Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd}
 	run.ExpectedTriggerTime = m.ExpectedTriggerTime
@@ -1127,25 +1230,14 @@ func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 // handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
 func (s *internalScheduler) handleRunResult(r runResult) {
 	su := r.unit
-	now := r.start
+
+	if r.retry {
+		s.handleRetry(r)
+		return
+	}
 
 	failedEnd := su.meta.TriggerWindowEnd
-	su.meta.LastRunTime = &now
-	su.meta.Count++
-	if r.err != nil {
-		su.consecutiveFailures++
-		su.meta.LastErroredRunTime = &now
-		su.meta.ErrorCount++
-		su.meta.LastError = r.err
-	} else {
-		su.consecutiveFailures = 0
-		// Only a successful run covers its window.
-		su.coveredUntil = su.meta.TriggerWindowEnd
-		su.hasRun = true
-		su.meta.LastSuccessfulRunTime = &now
-		su.meta.SuccessfulCount++
-		su.meta.LastError = nil
-	}
+	s.applyOutcome(su, r.start, r.err)
 	su.running = false
 	su.nextRun = time.Time{}
 	su.publish()
@@ -1168,8 +1260,57 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		s.scheduleTask(su)
 		return
 	}
+	s.advanceAfterFailure(su, r.inv, r.err, failedEnd)
+}
+
+// handleRetry records a failed attempt that is retried, without touching the task's state, and arms the
+// timer of the retry for the same window.
+func (s *internalScheduler) handleRetry(r runResult) {
+	su := r.unit
+	su.running = false
+	su.nextRun = time.Time{}
+	su.publish()
+
+	schedCtx := s.currentCtx()
+	if !s.isRegistered(su) || schedCtx.Err() != nil {
+		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Retry for overwritten or removed task, not scheduling")
+		return
+	}
+	s.record(su, InvocationRecord{Outcome: Failed, Error: r.err.Error(), Annotations: r.annotations, Started: r.start, Finished: r.finished})
+
+	su.lastAttemptInv = r.inv
+	su.lastAttemptErr = r.err
+	su.attempt++
+	s.armTimer(su, schedCtx, max(time.Until(r.retryAt), 0))
+	su.nextRun = r.retryAt
+	su.publish()
+}
+
+// applyOutcome updates the unit's counts and history with the final outcome of an invocation.
+func (s *internalScheduler) applyOutcome(su *schedulingUnit, start time.Time, err error) {
+	now := start
+	su.meta.LastRunTime = &now
+	su.meta.Count++
+	if err != nil {
+		su.consecutiveFailures++
+		su.meta.LastErroredRunTime = &now
+		su.meta.ErrorCount++
+		su.meta.LastError = err
+		return
+	}
+	su.consecutiveFailures = 0
+	// Only a successful run covers its window.
+	su.coveredUntil = su.meta.TriggerWindowEnd
+	su.hasRun = true
+	su.meta.LastSuccessfulRunTime = &now
+	su.meta.SuccessfulCount++
+	su.meta.LastError = nil
+}
+
+// advanceAfterFailure suspends the unit, re-runs its backfill window or merges the failed window forward.
+func (s *internalScheduler) advanceAfterFailure(su *schedulingUnit, inv *Invocation, err error, failedEnd time.Time) {
 	if s.maxConsecutiveFailures > 0 && su.consecutiveFailures >= s.maxConsecutiveFailures {
-		s.suspend(su, r.inv, r.err)
+		s.suspend(su, inv, err)
 		return
 	}
 	if su.backfilling {
