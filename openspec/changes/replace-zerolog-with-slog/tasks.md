@@ -12,4 +12,4 @@
 ## 3. Dependencies and docs
 
 - [ ] 3.1 Run `go mod tidy` and verify `github.com/rs/zerolog` no longer appears in `go.mod` or `go.sum`
-- [ ] 3.2 Update README/package docs to show `WithLogger(slog.New(...))` and `LevelTrace` usage, and note the breaking change; verify the documented snippet compiles (e.g. as an `Example` test)
+- [ ] 3.2 Update README/package docs to show `WithLogger(slog.New(...))` and `LevelTrace` usage, and note the breaking change, the duration unit difference, and that zerolog users can bridge with an existing slog-to-zerolog handler (no adapter is shipped); verify the documented snippet compiles (e.g. as an `Example` test)

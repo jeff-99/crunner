@@ -23,6 +23,9 @@ See proposal.md for motivation. Every log statement in `scheduler.go` uses zerol
 
 - **Telemetry parity test**: the test asserting that supplying an OpenTelemetry logger provider leaves the application log unchanged is ported to compare slog records (level, message, attributes) captured by a recording handler, not formatted text.
 
+- **No bundled zerolog adapter**: an adapter in this module would keep `github.com/rs/zerolog` in `go.mod`, defeating the change, and a nested module is more maintenance than a pre-1.0 project warrants. Migration notes instead point users to an existing slog-to-zerolog handler bridge and show `WithLogger(slog.New(handler))`.
+- **Conditional attributes** (the panic `stack` and the summary `lastError`) are collected in a `[]slog.Attr` and logged with one `LogAttrs` call. Durations use `slog.Duration`, which differs from zerolog's default numeric milliseconds; noted in the migration notes.
+
 ## Risks / Trade-offs
 
 - [Users depending on zerolog-specific output formatting] → Documented as breaking; they can bridge with a zerolog-backed `slog.Handler`.
