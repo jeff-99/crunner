@@ -15,7 +15,7 @@ crunner depends on `github.com/rs/zerolog` only for its logger option (`schedule
 ### New Capabilities
 
 ### Modified Capabilities
-- `telemetry`: the log-record requirement and its "zerolog unchanged" scenario refer to the slog logger instead of zerolog.
+- `telemetry`: the log-record requirement is replaced by one that refers to the slog logger instead of zerolog.
 - `scheduler-lifecycle`: the "Scheduler construction" requirement now specifies a standard-library structured logger, discard-by-default, and an exported trace level.
 
 ## Impact
