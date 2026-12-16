@@ -576,3 +576,54 @@ func TestGlobalProvidersAreTheDefault(t *testing.T) {
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
+
+func TestRetriesAreObservable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newOtel()
+		sch := start(t, h.options()...)
+		l := newAttemptLog()
+		mustRegister(t, sch, failTimes(l, 2, errors.New("boom")), every(10*time.Second), s.WithID("t"), s.WithMaxDrift(5*time.Second),
+			s.WithRetry(s.RetryPolicy{MaxRetries: 2, InitialDelay: time.Second}))
+		time.Sleep(14 * time.Second)
+		synctest.Wait()
+
+		spans := h.ended("crunner.run")
+		if assert.Len(t, spans, 3, "span per attempt") {
+			first, last := attrMap(spans[0].Attributes()), attrMap(spans[2].Attributes())
+			assert.Equal(t, first["crunner.invocation.id"], last["crunner.invocation.id"])
+			assert.NotEmpty(t, first["crunner.invocation.id"])
+			assert.Equal(t, "1", first["crunner.invocation.attempt"])
+			assert.Equal(t, "3", last["crunner.invocation.attempt"])
+			assert.Equal(t, codes.Error, spans[0].Status().Code)
+			assert.Equal(t, codes.Unset, spans[2].Status().Code)
+		}
+
+		rm := h.metrics(t)
+		task := map[string]string{"crunner.task.id": "t"}
+		assert.Equal(t, int64(2), counterValue(rm, "crunner.task.retries", task))
+		assert.Equal(t, int64(1), counterValue(rm, "crunner.task.runs", map[string]string{"crunner.task.id": "t", "crunner.run.outcome": "success"}))
+		assert.Equal(t, int64(0), counterValue(rm, "crunner.task.runs", map[string]string{"crunner.task.id": "t", "crunner.run.outcome": "error"}))
+		count, _ := histogramFor(rm, "crunner.task.run.duration", task)
+		assert.Equal(t, uint64(3), count)
+		count, _ = histogramFor(rm, "crunner.task.run.drift", task)
+		assert.Equal(t, uint64(1), count)
+
+		warns, errs := 0, 0
+		for _, r := range h.logRecords() {
+			switch r.Severity {
+			case log.SeverityWarn:
+				a := attrMap(r.Attributes)
+				if a["crunner.invocation.attempt"] != "" {
+					warns++
+					assert.Equal(t, "boom", a["exception.message"])
+					assert.NotEmpty(t, a["crunner.retry.due"])
+				}
+			case log.SeverityError:
+				errs++
+			}
+		}
+		assert.Equal(t, 2, warns)
+		assert.Equal(t, 0, errs)
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}

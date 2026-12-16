@@ -49,7 +49,8 @@ func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
 // telemetry holds the OpenTelemetry tracer, logger and instruments of one scheduler. With no-op providers
 // every call is cheap, so the scheduler calls it unconditionally.
 //
-// Signals: a span "crunner.run" per executed run; counters crunner.task.runs and crunner.task.skips;
+// Signals: a span "crunner.run" per executed attempt; counters crunner.task.runs (per invocation),
+// crunner.task.retries and crunner.task.skips;
 // histograms crunner.task.run.duration and crunner.task.run.drift (seconds); gauges crunner.tasks.registered,
 // crunner.runs.active and crunner.runs.queued; and log records for failed runs, skips, suspensions,
 // schedule failures and task summaries. The task ID is a metric attribute: hosts that register unbounded
@@ -60,6 +61,7 @@ type telemetry struct {
 	logger log.Logger
 
 	runs     metric.Int64Counter
+	retries  metric.Int64Counter
 	skips    metric.Int64Counter
 	duration metric.Float64Histogram
 	drift    metric.Float64Histogram
@@ -89,10 +91,11 @@ func newTelemetry(tp trace.TracerProvider, mp metric.MeterProvider, lp log.Logge
 		logger: lp.Logger(instrumentationName),
 	}
 	// Instrument constructors only fail for invalid names; a failed one is a no-op instrument.
-	t.runs, _ = t.meter.Int64Counter("crunner.task.runs", metric.WithUnit("{run}"), metric.WithDescription("Finished task runs by outcome."))
+	t.runs, _ = t.meter.Int64Counter("crunner.task.runs", metric.WithUnit("{run}"), metric.WithDescription("Finished invocations by outcome, counted once at their final outcome."))
+	t.retries, _ = t.meter.Int64Counter("crunner.task.retries", metric.WithUnit("{retry}"), metric.WithDescription("Retries scheduled after a failed attempt."))
 	t.skips, _ = t.meter.Int64Counter("crunner.task.skips", metric.WithUnit("{run}"), metric.WithDescription("Runs skipped because they started too late."))
-	t.duration, _ = t.meter.Float64Histogram("crunner.task.run.duration", metric.WithUnit("s"), metric.WithDescription("Duration of task runs."))
-	t.drift, _ = t.meter.Float64Histogram("crunner.task.run.drift", metric.WithUnit("s"), metric.WithDescription("How late each run started after its expected trigger time."))
+	t.duration, _ = t.meter.Float64Histogram("crunner.task.run.duration", metric.WithUnit("s"), metric.WithDescription("Duration of task attempts."))
+	t.drift, _ = t.meter.Float64Histogram("crunner.task.run.drift", metric.WithUnit("s"), metric.WithDescription("How late each invocation started after its expected trigger time, measured at its first attempt."))
 	t.registered, _ = t.meter.Int64ObservableGauge("crunner.tasks.registered", metric.WithUnit("{task}"), metric.WithDescription("Registered tasks."))
 	t.active, _ = t.meter.Int64ObservableGauge("crunner.runs.active", metric.WithUnit("{run}"), metric.WithDescription("Runs executing."))
 	t.queued, _ = t.meter.Int64ObservableGauge("crunner.runs.queued", metric.WithUnit("{run}"), metric.WithDescription("Runs waiting for a free slot."))
@@ -142,11 +145,13 @@ func (t *telemetry) stopObserving() {
 
 func taskAttr(id string) attribute.KeyValue { return attribute.String("crunner.task.id", id) }
 
-// startRun starts the span of a run and records its drift. The returned context carries the span.
+// startRun starts the span of an attempt and, for an invocation's first attempt, records its drift. The returned context carries the span.
 func (t *telemetry) startRun(ctx context.Context, inv *Invocation) (context.Context, trace.Span) {
 	drift := inv.StartedAt().Sub(inv.ExpectedAt()).Seconds()
 	attrs := []attribute.KeyValue{
 		taskAttr(inv.TaskID()),
+		attribute.String("crunner.invocation.id", inv.ID()),
+		attribute.Int("crunner.invocation.attempt", inv.Attempt()),
 		attribute.String("crunner.run.window_start", inv.Window().Start.Format(time.RFC3339Nano)),
 		attribute.String("crunner.run.window_end", inv.Window().End.Format(time.RFC3339Nano)),
 		attribute.String("crunner.run.expected_trigger_time", inv.ExpectedAt().Format(time.RFC3339Nano)),
@@ -157,12 +162,26 @@ func (t *telemetry) startRun(ctx context.Context, inv *Invocation) (context.Cont
 		attrs = append(attrs, attribute.String("crunner.tag."+k, v))
 	}
 	ctx, span := t.tracer.Start(ctx, "crunner.run", trace.WithSpanKind(trace.SpanKindInternal), trace.WithAttributes(attrs...))
-	t.drift.Record(ctx, drift, metric.WithAttributes(taskAttr(inv.TaskID())))
+	if inv.Attempt() == 1 {
+		t.drift.Record(ctx, drift, metric.WithAttributes(taskAttr(inv.TaskID())))
+	}
 	return ctx, span
 }
 
-// endRun ends the run's span and records the run's metrics and, for a failure, its log record.
-func (t *telemetry) endRun(ctx context.Context, span trace.Span, inv *Invocation, annotations map[string]string, finished time.Time, err error) {
+// runAttrs are the attributes of log records about one attempt.
+func runAttrs(inv *Invocation, err error) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		taskAttr(inv.TaskID()),
+		attribute.String("crunner.invocation.id", inv.ID()),
+		attribute.Int("crunner.invocation.attempt", inv.Attempt()),
+		attribute.String("exception.message", err.Error()),
+	}
+}
+
+// endRun ends the attempt's span and records its duration. A zero retryAt means the attempt is the
+// invocation's final outcome, which is then counted and, for a failure, logged; otherwise a failed attempt
+// is counted as a retry and logged as a warning.
+func (t *telemetry) endRun(ctx context.Context, span trace.Span, inv *Invocation, annotations map[string]string, finished time.Time, err error, retryAt time.Time) {
 	for k, v := range annotations {
 		span.SetAttributes(attribute.String("crunner.annotation."+k, v))
 	}
@@ -177,17 +196,31 @@ func (t *telemetry) endRun(ctx context.Context, span trace.Span, inv *Invocation
 		span.RecordError(err, opts...)
 		span.SetStatus(codes.Error, err.Error())
 
-		attrs := []attribute.KeyValue{attribute.String("crunner.task.id", inv.TaskID()), attribute.String("exception.message", err.Error())}
+		attrs := runAttrs(inv, err)
 		if panicErr != nil {
 			attrs = append(attrs, attribute.String("exception.stacktrace", string(panicErr.Stack)))
 		}
-		t.emit(ctx, log.SeverityError, "Task execution failed", attrs...)
+		if retryAt.IsZero() {
+			t.emit(ctx, log.SeverityError, "Task execution failed", attrs...)
+		} else {
+			attrs = append(attrs, attribute.String("crunner.retry.due", retryAt.Format(time.RFC3339Nano)))
+			t.emit(ctx, log.SeverityWarn, "Task attempt failed; retrying", attrs...)
+			t.retries.Add(ctx, 1, metric.WithAttributes(taskAttr(inv.TaskID())))
+		}
 	}
 	span.End(trace.WithTimestamp(finished))
 
 	set := metric.WithAttributes(taskAttr(inv.TaskID()), attribute.String("crunner.run.outcome", outcome))
-	t.runs.Add(ctx, 1, set)
+	if retryAt.IsZero() {
+		t.runs.Add(ctx, 1, set)
+	}
 	t.duration.Record(ctx, finished.Sub(inv.StartedAt()).Seconds(), set)
+}
+
+// recordAbandoned counts and logs the final failure of an invocation whose retry was dropped in the queue.
+func (t *telemetry) recordAbandoned(ctx context.Context, inv *Invocation, err error) {
+	t.runs.Add(ctx, 1, metric.WithAttributes(taskAttr(inv.TaskID()), attribute.String("crunner.run.outcome", "error")))
+	t.emit(ctx, log.SeverityError, "Task execution failed", runAttrs(inv, err)...)
 }
 
 func (t *telemetry) recordSkip(ctx context.Context, inv *Invocation) {

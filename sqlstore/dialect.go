@@ -144,3 +144,22 @@ func (d Dialect) migrationOneStatements(prefix string) []string {
 		fmt.Sprintf("CREATE INDEX %sinvocations_task_window ON %s (task_id, window_start)", prefix, inv),
 	}
 }
+
+// migrationTwoStatements adds the invocation ID and attempt number to the invocation log. Rows from before
+// have no invocation ID and attempt 1.
+func (d Dialect) migrationTwoStatements(prefix string) []string {
+	inv := prefix + "invocations"
+	add := "ADD COLUMN"
+	if d.name == "sqlserver" {
+		add = "ADD"
+	}
+	idType := "VARCHAR(64)"
+	if d.name == "sqlserver" {
+		idType = "NVARCHAR(64)"
+	}
+	return []string{
+		fmt.Sprintf("ALTER TABLE %s %s invocation_id %s NULL", inv, add, idType),
+		fmt.Sprintf("ALTER TABLE %s %s attempt INT NOT NULL DEFAULT 1", inv, add),
+		fmt.Sprintf("CREATE INDEX %sinvocations_task_invocation ON %s (task_id, invocation_id)", prefix, inv),
+	}
+}

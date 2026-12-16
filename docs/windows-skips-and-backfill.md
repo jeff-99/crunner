@@ -176,6 +176,28 @@ is not backfilling:
 After `WithMaxConsecutiveFailures` (default 10) failures in a row the task is suspended, regardless of
 backfill, and stays unscheduled until it is registered again. The suspend callback fires once.
 
+### 5.6 Retries
+
+`WithRetry` adds an inner loop. An **invocation** is the work for one window and has one or more
+**attempts**; the window logic above is the outer loop and does not change. A failed attempt (error, panic
+or task timeout, but not `Permanent` errors or a cancellation by `Stop`) is retried for the **same window**
+after `InitialDelay * Multiplier^(n-1)` (capped by `MaxDelay`, no jitter), as long as retries are left and
+the retry is due **before both** `windowEnd + MaxDrift` and the next grid point after the window end.
+MaxDrift is therefore the retry budget, and a task that retries needs a MaxDrift greater than its
+`InitialDelay` (checked at registration). A raised MaxDrift also lets an overrunning task run late instead
+of being skipped.
+
+- Callbacks, counts, the last error, suspension and the merge of the failed window happen once, at the
+  invocation's final outcome. Attempts that are retried only write a record.
+- When no retry fits, the invocation fails as in 5.5: its window is merged into the next one, with no skip
+  callback.
+- A retry that waits in the queue (`WithMaxConcurrentRuns`) beyond MaxDrift measured from the window end is
+  dropped, not skipped; the last attempt's failure is the final outcome.
+- `Stop`, removal or replacement during a backoff drops the retry. After a restart the window is covered by
+  a new invocation (new ID, attempt 1).
+- Each attempt has its own span and record; `inv.ID()` is shared by all attempts, `inv.Attempt()` counts
+  from 1, statistics are frozen for the whole invocation and annotations belong to one attempt.
+
 ## 6. With backfill
 
 Backfill needs `WithBackfill()` **and** `WithNotBefore(t)`; backfill without NotBefore is rejected at
@@ -211,6 +233,10 @@ configurable), indefinitely. A window that always fails therefore blocks the who
 consecutive-failure suspension (`WithMaxConsecutiveFailures`) ends it. Contrast with 5.5, where a caught-up
 task merges the failed window forward and moves on. After a successful retry, backfill continues with the
 next window immediately.
+
+With a retry policy (5.6) the attempts of an invocation come first, bounded only by the attempt count (no
+MaxDrift or next-tick limit). When the invocation finally fails, the same window runs again 500 ms later as a
+new invocation, and the consecutive-failure count rises by one per invocation, not per attempt.
 
 ### 6.4 Backfill, caught up, then the scheduler goes down
 
@@ -267,6 +293,7 @@ bounded skip-and-merge instead), make the work cheaper, or lengthen the interval
 | How long was the task unable to run? | `skipped_at - expected_at` on the skip row, or the next run's window length |
 | What did a run cover? | `inv.Window()`, or `window_start`/`window_end` on the record |
 | Is a backfill in progress? | Runs whose `window_end` is far before `started_at` (`expected_at` is set to the start time, so it will not show it), many runs per second for one task; trace log "Task is backfilling" |
+| Which attempts made up an invocation? | `invocation_id` and `attempt` on the records; `crunner.invocation.*` span attributes; `crunner.task.retries`; warn log "Task attempt failed; retrying" |
 | Is the task late? | `crunner.task.run.drift`. **Does not show backfill lag**: backfilling windows have expected time = now. |
 
 Known gaps (current behaviour, not guarantees):
