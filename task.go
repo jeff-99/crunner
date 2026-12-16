@@ -5,10 +5,12 @@ import (
 	"fmt"
 )
 
-type Task func(ctx context.Context, meta TriggerMetadata) error
+// Task is the function a scheduler runs. It receives the invocation it is executing: its trigger window,
+// the task's tags and history, and Annotate to record what the invocation did.
+type Task func(ctx context.Context, inv *Invocation) error
 
 func SimpleTask(f func(ctx context.Context) error) Task {
-	return func(ctx context.Context, meta TriggerMetadata) error {
+	return func(ctx context.Context, inv *Invocation) error {
 		return f(ctx)
 	}
 }

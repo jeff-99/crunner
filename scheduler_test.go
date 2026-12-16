@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,7 +52,7 @@ func TestSchedulingSimpleTask(t *testing.T) {
 
 		tickXSeconds(5 * time.Second)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		assert.Equal(t, int32(5), count.Load())
 
@@ -120,7 +122,7 @@ func TestSchedulingTaskEveryXSeconds(t *testing.T) {
 
 				tickXSeconds(time.Duration(numberOfIntervals) * interval)
 
-				scheduler.Stop()
+				scheduler.Stop(context.Background())
 
 				expectedCount := int32(test.expectedRuns)
 				assert.Equal(t, expectedCount, count.Load())
@@ -178,7 +180,7 @@ func TestSchedulingTaskAfterXIntervalsOfRunning(t *testing.T) {
 		assert.Equal(t, int32(7), intervalScheduleCount.Load())
 		assert.Equal(t, int32(7), cronScheduleCount.Load())
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 
@@ -206,11 +208,11 @@ func TestRemovingTaskStopsExecution(t *testing.T) {
 		tickXSeconds(2 * time.Second)
 		assert.Equal(t, int32(2), count.Load())
 
-		scheduler.RemoveTask("test-task")
+		scheduler.RemoveTask(context.Background(), "test-task")
 
 		tickXSeconds(2 * time.Second)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		assert.Equal(t, int32(2), count.Load())
 
@@ -241,7 +243,7 @@ func TestStoppingAndStartingScheduler(t *testing.T) {
 		tickXSeconds(2 * time.Second)
 		assert.Equal(t, int32(2), count.Load())
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		tickXSeconds(2 * time.Second)
 
@@ -253,7 +255,7 @@ func TestStoppingAndStartingScheduler(t *testing.T) {
 		// MaxDrift, so both run on restart, followed by [4s,5s) and [5s,6s): 2 + 4 = 6 runs.
 		assert.Equal(t, int32(6), count.Load())
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 
@@ -282,7 +284,7 @@ func TestSchedulerSuccessCallback(t *testing.T) {
 			s.SimpleTask(task),
 			s.WithIntervalSchedule(1*time.Second),
 			s.WithID("test-task"),
-			s.WithSuccessCallback(func(ctx context.Context) {
+			s.WithSuccessCallback(func(ctx context.Context, inv s.InvocationInfo) {
 				succesfulExecution.Add(1)
 			}),
 		)
@@ -291,7 +293,7 @@ func TestSchedulerSuccessCallback(t *testing.T) {
 		assert.Equal(t, int32(2), count.Load())
 		assert.Equal(t, int32(1), succesfulExecution.Load())
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 
@@ -321,7 +323,7 @@ func TestSchedulerErrorCallback(t *testing.T) {
 			s.SimpleTask(task),
 			s.WithIntervalSchedule(1*time.Second),
 			s.WithID("test-task"),
-			s.WithErrorCallback(func(ctx context.Context, err error) {
+			s.WithErrorCallback(func(ctx context.Context, inv s.InvocationInfo, err error) {
 				erroredExecutions.Add(1)
 			}),
 		)
@@ -330,13 +332,13 @@ func TestSchedulerErrorCallback(t *testing.T) {
 		assert.Equal(t, int32(2), count.Load())
 		assert.Equal(t, int32(1), erroredExecutions.Load())
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 
 }
 
-func TestTriggerMetadataInTask(t *testing.T) {
+func TestInvocationInTask(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scheduler := s.New()
@@ -344,18 +346,18 @@ func TestTriggerMetadataInTask(t *testing.T) {
 		schedulingStart := time.Now()
 
 		var mu sync.Mutex
-		var last s.TriggerMetadata
+		var last invView
 
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			mu.Lock()
 			defer mu.Unlock()
-			last = meta
+			last = view(inv)
 			return nil
 		}
 		snapshot := func() (expected, actual, triggerWindowStart, triggerWindowEnd time.Time) {
 			mu.Lock()
 			defer mu.Unlock()
-			return last.ExpectedTriggerTime, last.ActualTriggerTime, last.TriggerWindowStart, last.TriggerWindowEnd
+			return last.Expected, last.Started, last.Window.Start, last.Window.End
 		}
 
 		scheduler.Start(t.Context())
@@ -395,7 +397,7 @@ func TestTriggerMetadataInTask(t *testing.T) {
 		assert.Equal(t, schedulingStart.Add(2*time.Second), triggerWindowStart)
 		assert.Equal(t, schedulingStart.Add(4*time.Second), triggerWindowEnd)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 }
@@ -407,7 +409,7 @@ func TestTaskWithBackfill(t *testing.T) {
 
 		var counter atomic.Int32
 
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			counter.Add(1)
 			return nil
 		}
@@ -430,7 +432,7 @@ func TestTaskWithBackfill(t *testing.T) {
 
 		assert.Equal(t, 10, int(counter.Load()))
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 	})
 }
@@ -473,10 +475,10 @@ func TestTaskTriggerWindows(t *testing.T) {
 				scheduler := s.New()
 
 				var windows []triggerWindow
-				task := func(ctx context.Context, meta s.TriggerMetadata) error {
+				task := func(ctx context.Context, inv *s.Invocation) error {
 					windows = append(windows, triggerWindow{
-						start: meta.TriggerWindowStart,
-						end:   meta.TriggerWindowEnd,
+						start: inv.Window().Start,
+						end:   inv.Window().End,
 					})
 					return nil
 				}
@@ -492,7 +494,7 @@ func TestTaskTriggerWindows(t *testing.T) {
 				tickXSeconds(time.Duration(numberOfIntervals) * interval)
 
 				// Stop waits for running tasks, so reading windows afterwards is race-free.
-				scheduler.Stop()
+				scheduler.Stop(context.Background())
 
 				if interval%time.Second == 0 {
 					// interval task always start immediately, so we should have one more window than the number of intervals
@@ -563,10 +565,10 @@ func TestTaskTriggerWindowsWithBackfill(t *testing.T) {
 				scheduler := s.New()
 
 				var windows []triggerWindow
-				task := func(ctx context.Context, meta s.TriggerMetadata) error {
+				task := func(ctx context.Context, inv *s.Invocation) error {
 					windows = append(windows, triggerWindow{
-						start: meta.TriggerWindowStart,
-						end:   meta.TriggerWindowEnd,
+						start: inv.Window().Start,
+						end:   inv.Window().End,
 					})
 					return nil
 				}
@@ -584,7 +586,7 @@ func TestTaskTriggerWindowsWithBackfill(t *testing.T) {
 				tickXSeconds(time.Duration(numberOfIntervals) * interval)
 
 				// Stop waits for running tasks, so reading windows afterwards is race-free.
-				scheduler.Stop()
+				scheduler.Stop(context.Background())
 
 				// with backfill enabled and a start time before the epoch, so we can calculate the number of backfill jobs and add them to the number of intervals
 				// backfills := int(startTimeDelta / interval)
@@ -618,7 +620,7 @@ func TestScheduleNextError(t *testing.T) {
 		scheduler := s.New()
 		runCount := atomic.Int32{}
 
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			runCount.Add(1)
 			return nil
 		}
@@ -638,7 +640,7 @@ func TestScheduleNextError(t *testing.T) {
 		runtime.Gosched() // Yield to increase chance of main loop running
 		time.Sleep(100 * time.Millisecond)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		// Assert that the task never ran because scheduling failed
 		assert.Equal(t, int32(0), runCount.Load(), "Task should not run if schedule.Next errors")
@@ -654,13 +656,13 @@ func TestRegisterTaskOverwrite(t *testing.T) {
 		taskID := "overwrite-test-task"
 
 		// Task 1 increments count1
-		task1 := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task1 := func(ctx context.Context, inv *s.Invocation) error {
 			count1.Add(1)
 			return nil
 		}
 
 		// Task 2 increments count2
-		task2 := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task2 := func(ctx context.Context, inv *s.Invocation) error {
 			count2.Add(1)
 			return nil
 		}
@@ -708,7 +710,7 @@ func TestRegisterTaskOverwrite(t *testing.T) {
 		assert.Equal(t, int32(1), count1.Load(), "Task 1 count should still remain 1")
 		assert.Equal(t, int32(2), count2.Load(), "Task 2 should run a second time")
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
@@ -719,7 +721,7 @@ func TestRemoveTaskRepeatedly(t *testing.T) {
 		taskID := "remove-repeatedly-test"
 		count := atomic.Int32{}
 
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			count.Add(1)
 			return nil
 		}
@@ -739,7 +741,7 @@ func TestRemoveTaskRepeatedly(t *testing.T) {
 		assert.Equal(t, int32(1), count.Load(), "Task should run once before removal")
 
 		// Remove the task (first time)
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.NoError(t, err, "First RemoveTask should succeed")
 
 		// Wait to ensure it doesn't run again
@@ -747,15 +749,15 @@ func TestRemoveTaskRepeatedly(t *testing.T) {
 		assert.Equal(t, int32(1), count.Load(), "Task should not run after removal")
 
 		// Remove the task again (second time)
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.Error(t, err, "Second RemoveTask for the same ID should fail")
-		assert.Contains(t, err.Error(), fmt.Sprintf("task with id %s not found", taskID), "Error message should indicate task not found")
+		assert.ErrorIs(t, err, s.ErrTaskNotFound)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
-func TestRemoveTaskCancelCallback(t *testing.T) {
+func TestRemoveTaskRemovedCallback(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scheduler := s.New()
@@ -763,7 +765,7 @@ func TestRemoveTaskCancelCallback(t *testing.T) {
 		taskRunCount := atomic.Int32{}
 		cancelCallbackCount := atomic.Int32{}
 
-		task := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task := func(ctx context.Context, inv *s.Invocation) error {
 			taskRunCount.Add(1)
 			return nil
 		}
@@ -779,7 +781,7 @@ func TestRemoveTaskCancelCallback(t *testing.T) {
 			task,
 			s.WithIntervalSchedule(1*time.Second),
 			s.WithID(taskID),
-			s.WithCancelCallback(cancelCallback),
+			s.WithRemovedCallback(cancelCallback),
 		)
 		assert.NoError(t, err, "RegisterTask should succeed")
 
@@ -789,7 +791,7 @@ func TestRemoveTaskCancelCallback(t *testing.T) {
 		assert.Equal(t, int32(0), cancelCallbackCount.Load(), "Cancel callback should not have run yet")
 
 		// Remove the task
-		err = scheduler.RemoveTask(taskID)
+		err = scheduler.RemoveTask(context.Background(), taskID)
 		assert.NoError(t, err, "RemoveTask should succeed")
 
 		// Allow time for the cancel callback goroutine to execute
@@ -803,11 +805,11 @@ func TestRemoveTaskCancelCallback(t *testing.T) {
 		tickXSeconds(1 * time.Second)
 		assert.Equal(t, int32(1), taskRunCount.Load(), "Task should not run after removal")
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
-func TestOverwriteTaskCancelCallback(t *testing.T) {
+func TestOverwriteTaskRemovedCallback(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scheduler := s.New()
@@ -817,7 +819,7 @@ func TestOverwriteTaskCancelCallback(t *testing.T) {
 		cancel1CallbackCount := atomic.Int32{}
 
 		// Task 1
-		task1 := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task1 := func(ctx context.Context, inv *s.Invocation) error {
 			task1RunCount.Add(1)
 			return nil
 		}
@@ -828,7 +830,7 @@ func TestOverwriteTaskCancelCallback(t *testing.T) {
 		}
 
 		// Task 2 (no cancel callback needed for this test)
-		task2 := func(ctx context.Context, meta s.TriggerMetadata) error {
+		task2 := func(ctx context.Context, inv *s.Invocation) error {
 			task2RunCount.Add(1)
 			return nil
 		}
@@ -840,7 +842,7 @@ func TestOverwriteTaskCancelCallback(t *testing.T) {
 			task1,
 			s.WithIntervalSchedule(1*time.Second),
 			s.WithID(taskID),
-			s.WithCancelCallback(cancelCallback1), // Add cancel callback here
+			s.WithRemovedCallback(cancelCallback1), // Add cancel callback here
 		)
 		assert.NoError(t, err, "RegisterTask 1 should succeed")
 
@@ -874,7 +876,7 @@ func TestOverwriteTaskCancelCallback(t *testing.T) {
 		assert.Equal(t, task2RunCount.Load(), int32(1), "Task 2 should run again") // Should be at least 2 now
 		assert.Equal(t, int32(1), cancel1CallbackCount.Load(), "Cancel callback 1 count should remain 1")
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
@@ -905,16 +907,16 @@ func TestMassDriftSkipDoesNotStallScheduler(t *testing.T) {
 		for i := range lateTasks {
 			schedules[i] = &lateOnceSchedule{}
 			err := scheduler.RegisterTask(
-				func(ctx context.Context, meta s.TriggerMetadata) error { lateRuns.Add(1); return nil },
+				func(ctx context.Context, inv *s.Invocation) error { lateRuns.Add(1); return nil },
 				schedules[i],
 				s.WithID(fmt.Sprintf("late-%d", i)),
 				s.WithMaxDrift(time.Second),
-				s.WithCancelCallback(func(ctx context.Context) { cancelled.Add(1) }),
+				s.WithSkipCallback(func(ctx context.Context, _ s.InvocationInfo) { cancelled.Add(1) }),
 			)
 			assert.NoError(t, err)
 		}
 		err := scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { canaryRuns.Add(1); return nil },
+			func(ctx context.Context, inv *s.Invocation) error { canaryRuns.Add(1); return nil },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("canary"),
 		)
@@ -930,7 +932,7 @@ func TestMassDriftSkipDoesNotStallScheduler(t *testing.T) {
 		}
 		assert.Equal(t, int32(5), canaryRuns.Load(), "canary task should keep running")
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
@@ -944,17 +946,17 @@ func TestBlockingDriftSkipCallbackDoesNotBlockOtherTasks(t *testing.T) {
 		callbackReturned := make(chan struct{})
 
 		scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { return nil },
+			func(ctx context.Context, inv *s.Invocation) error { return nil },
 			sch,
 			s.WithID("late"),
 			s.WithMaxDrift(time.Second),
-			s.WithCancelCallback(func(ctx context.Context) {
+			s.WithSkipCallback(func(ctx context.Context, _ s.InvocationInfo) {
 				<-release
 				close(callbackReturned)
 			}),
 		)
 		scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { canaryRuns.Add(1); return nil },
+			func(ctx context.Context, inv *s.Invocation) error { canaryRuns.Add(1); return nil },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("canary"),
 		)
@@ -967,7 +969,7 @@ func TestBlockingDriftSkipCallbackDoesNotBlockOtherTasks(t *testing.T) {
 
 		stopped := make(chan struct{})
 		go func() {
-			scheduler.Stop()
+			scheduler.Stop(context.Background())
 			close(stopped)
 		}()
 		synctest.Wait()
@@ -989,7 +991,7 @@ func TestStressConcurrentRegisterReplaceRemoveStop(t *testing.T) {
 
 	var stableRuns atomic.Int64
 	assert.NoError(t, scheduler.RegisterTask(
-		func(ctx context.Context, meta s.TriggerMetadata) error {
+		func(ctx context.Context, inv *s.Invocation) error {
 			stableRuns.Add(1)
 			return nil
 		},
@@ -1006,19 +1008,19 @@ func TestStressConcurrentRegisterReplaceRemoveStop(t *testing.T) {
 			for i := 0; time.Now().Before(deadline); i++ {
 				id := fmt.Sprintf("stress-%d", (g+i)%6)
 				_ = scheduler.RegisterTask(
-					func(ctx context.Context, meta s.TriggerMetadata) error { return nil },
+					func(ctx context.Context, inv *s.Invocation) error { return nil },
 					s.WithIntervalSchedule(time.Millisecond),
 					s.WithID(id),
 				)
 				if i%3 == 0 {
-					_ = scheduler.RemoveTask(id)
+					_ = scheduler.RemoveTask(context.Background(), id)
 				}
 			}
 		}()
 	}
 	wg.Wait()
 
-	assert.NoError(t, scheduler.Stop())
+	assert.NoError(t, scheduler.Stop(context.Background()))
 	assert.Positive(t, stableRuns.Load(), "an untouched task should keep running during the churn")
 }
 
@@ -1033,12 +1035,12 @@ func TestSupersededTaskPendingTimerDoesNotRun(t *testing.T) {
 	for name, supersede := range map[string]func(scheduler s.Scheduler) error{
 		"replaced": func(scheduler s.Scheduler) error {
 			return scheduler.RegisterTask(
-				func(ctx context.Context, meta s.TriggerMetadata) error { return nil },
+				func(ctx context.Context, inv *s.Invocation) error { return nil },
 				fixedSchedule{after: time.Hour},
 				s.WithID("task"),
 			)
 		},
-		"removed": func(scheduler s.Scheduler) error { return scheduler.RemoveTask("task") },
+		"removed": func(scheduler s.Scheduler) error { return scheduler.RemoveTask(context.Background(), "task") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1048,7 +1050,7 @@ func TestSupersededTaskPendingTimerDoesNotRun(t *testing.T) {
 
 				assert.NoError(t, scheduler.Start(t.Context()))
 				assert.NoError(t, scheduler.RegisterTask(
-					func(ctx context.Context, meta s.TriggerMetadata) error { oldRuns.Add(1); return nil },
+					func(ctx context.Context, inv *s.Invocation) error { oldRuns.Add(1); return nil },
 					fixedSchedule{after: 5 * time.Second},
 					s.WithID("task"),
 				))
@@ -1059,13 +1061,13 @@ func TestSupersededTaskPendingTimerDoesNotRun(t *testing.T) {
 				tickXSeconds(10 * time.Second)
 				assert.Equal(t, int32(0), oldRuns.Load(), "old task must not run after its pending timer fires")
 
-				scheduler.Stop()
+				scheduler.Stop(context.Background())
 			})
 		})
 	}
 }
 
-func TestConcurrentRegistrationsSameIDCancelDisplacedExactlyOnce(t *testing.T) {
+func TestConcurrentRegistrationsSameIDRemoveDisplacedExactlyOnce(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scheduler := s.New()
@@ -1083,10 +1085,10 @@ func TestConcurrentRegistrationsSameIDCancelDisplacedExactlyOnce(t *testing.T) {
 				defer wg.Done()
 				<-start
 				assert.NoError(t, scheduler.RegisterTask(
-					func(ctx context.Context, meta s.TriggerMetadata) error { runs.Add(1); return nil },
+					func(ctx context.Context, inv *s.Invocation) error { runs.Add(1); return nil },
 					s.WithIntervalSchedule(time.Second),
 					s.WithID("same"),
-					s.WithCancelCallback(func(ctx context.Context) { cancels[i].Add(1) }),
+					s.WithRemovedCallback(func(ctx context.Context) { cancels[i].Add(1) }),
 				))
 			}()
 		}
@@ -1105,7 +1107,7 @@ func TestConcurrentRegistrationsSameIDCancelDisplacedExactlyOnce(t *testing.T) {
 		assert.Equal(t, int32(1), runs.Load(), "exactly one registration remains and runs")
 		assert.Len(t, scheduler.ScheduledTasks(), 1)
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
@@ -1117,10 +1119,10 @@ func TestConcurrentRemoveSameIDSucceedsOnce(t *testing.T) {
 
 		var cancelled atomic.Int32
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { return nil },
+			func(ctx context.Context, inv *s.Invocation) error { return nil },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("victim"),
-			s.WithCancelCallback(func(ctx context.Context) { cancelled.Add(1) }),
+			s.WithRemovedCallback(func(ctx context.Context) { cancelled.Add(1) }),
 		))
 
 		const n = 50
@@ -1132,7 +1134,7 @@ func TestConcurrentRemoveSameIDSucceedsOnce(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				if scheduler.RemoveTask("victim") == nil {
+				if scheduler.RemoveTask(context.Background(), "victim") == nil {
 					successes.Add(1)
 				}
 			}()
@@ -1144,7 +1146,7 @@ func TestConcurrentRemoveSameIDSucceedsOnce(t *testing.T) {
 		assert.Equal(t, int32(1), successes.Load(), "exactly one RemoveTask succeeds")
 		assert.Equal(t, int32(1), cancelled.Load(), "cancel callback fires exactly once")
 
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 	})
 }
 
@@ -1170,19 +1172,19 @@ func TestPanickingTaskIsReportedAsError(t *testing.T) {
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { panic("boom") },
+			func(ctx context.Context, inv *s.Invocation) error { panic("boom") },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("panicker"),
-			s.WithErrorCallback(func(ctx context.Context, err error) {
+			s.WithErrorCallback(func(ctx context.Context, inv s.InvocationInfo, err error) {
 				mu.Lock()
 				defer mu.Unlock()
 				gotErr = err
 			}),
-			s.WithSuccessCallback(func(ctx context.Context) { successes.Add(1) }),
+			s.WithSuccessCallback(func(ctx context.Context, inv s.InvocationInfo) { successes.Add(1) }),
 		))
 
 		tickXSeconds(1 * time.Second)
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -1203,19 +1205,19 @@ func TestPanickingTaskKeepsRunningAndDoesNotAffectOthers(t *testing.T) {
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { panics.Add(1); panic("always") },
+			func(ctx context.Context, inv *s.Invocation) error { panics.Add(1); panic("always") },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("panicker"),
-			s.WithErrorCallback(func(ctx context.Context, err error) { errorCallbacks.Add(1) }),
+			s.WithErrorCallback(func(ctx context.Context, inv s.InvocationInfo, err error) { errorCallbacks.Add(1) }),
 		))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { healthy.Add(1); return nil },
+			func(ctx context.Context, inv *s.Invocation) error { healthy.Add(1); return nil },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("healthy"),
 		))
 
 		tickXSeconds(5 * time.Second)
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		assert.Equal(t, int32(5), panics.Load(), "panicking task is rescheduled on every window")
 		assert.Equal(t, int32(5), errorCallbacks.Load())
@@ -1232,10 +1234,10 @@ func TestPanicWithErrorValueUnwraps(t *testing.T) {
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { panic(io.EOF) },
+			func(ctx context.Context, inv *s.Invocation) error { panic(io.EOF) },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("eof"),
-			s.WithErrorCallback(func(ctx context.Context, err error) {
+			s.WithErrorCallback(func(ctx context.Context, inv s.InvocationInfo, err error) {
 				mu.Lock()
 				defer mu.Unlock()
 				gotErr = err
@@ -1243,7 +1245,7 @@ func TestPanicWithErrorValueUnwraps(t *testing.T) {
 		))
 
 		tickXSeconds(1 * time.Second)
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -1253,11 +1255,13 @@ func TestPanicWithErrorValueUnwraps(t *testing.T) {
 
 func TestRegisterTaskValidation(t *testing.T) {
 	t.Parallel()
-	okTask := func(ctx context.Context, meta s.TriggerMetadata) error { return nil }
+	okTask := func(ctx context.Context, inv *s.Invocation) error { return nil }
 	now := time.Now()
 	var nilSuccess s.SuccessCallback
 	var nilError s.ErrorCallback
-	var nilCancel s.CancelCallback
+	var nilRemoved s.RemovedCallback
+	var nilSkip s.SkipCallback
+	var nilCompleted s.CompletedCallback
 
 	tests := map[string]struct {
 		task     s.Task
@@ -1276,7 +1280,11 @@ func TestRegisterTaskValidation(t *testing.T) {
 		"backfill without not before": {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithBackfill()}, []error{s.ErrInvalidOption}},
 		"nil success callback":        {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithSuccessCallback(nilSuccess)}, []error{s.ErrInvalidOption}},
 		"nil error callback":          {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithErrorCallback(nilError)}, []error{s.ErrInvalidOption}},
-		"nil cancel callback":         {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithCancelCallback(nilCancel)}, []error{s.ErrInvalidOption}},
+		"nil skip callback":           {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithSkipCallback(nilSkip)}, []error{s.ErrInvalidOption}},
+		"nil removed callback":        {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithRemovedCallback(nilRemoved)}, []error{s.ErrInvalidOption}},
+		"zero max runs":               {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxRuns(0)}, []error{s.ErrInvalidOption}},
+		"negative max runs":           {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxRuns(-1)}, []error{s.ErrInvalidOption}},
+		"nil completed callback":      {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithCompletedCallback(nilCompleted)}, []error{s.ErrInvalidOption}},
 		"multiple problems":           {nil, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxDrift(-time.Second)}, []error{s.ErrInvalidTask, s.ErrInvalidOption}},
 		"all three kinds":             {nil, nil, []s.SchedulingOption{s.WithMaxDrift(-time.Second)}, []error{s.ErrInvalidTask, s.ErrInvalidSchedule, s.ErrInvalidOption}},
 	}
@@ -1299,7 +1307,7 @@ func TestRegisterTaskValidation(t *testing.T) {
 func TestRegisterTaskValidRegistrationsAreAccepted(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	okTask := func(ctx context.Context, meta s.TriggerMetadata) error { return nil }
+	okTask := func(ctx context.Context, inv *s.Invocation) error { return nil }
 
 	for name, opts := range map[string][]s.SchedulingOption{
 		"defaults":       nil,
@@ -1307,7 +1315,8 @@ func TestRegisterTaskValidRegistrationsAreAccepted(t *testing.T) {
 		"valid range":    {s.WithNotBefore(now), s.WithNotAfter(now.Add(time.Hour))},
 		"backfill":       {s.WithNotBefore(now.Add(-time.Hour)), s.WithBackfill()},
 		"only not after": {s.WithNotAfter(now)},
-		"all callbacks":  {s.WithSuccessCallback(func(context.Context) {}), s.WithErrorCallback(func(context.Context, error) {}), s.WithCancelCallback(func(context.Context) {})},
+		"max runs":       {s.WithMaxRuns(1), s.WithCompletedCallback(func(context.Context, s.TaskInfo, s.CompletionReason) {})},
+		"all callbacks":  {s.WithSuccessCallback(func(context.Context, s.InvocationInfo) {}), s.WithErrorCallback(func(context.Context, s.InvocationInfo, error) {}), s.WithSkipCallback(func(context.Context, s.InvocationInfo) {}), s.WithRemovedCallback(func(context.Context) {}), s.WithCompletedCallback(func(context.Context, s.TaskInfo, s.CompletionReason) {})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scheduler := s.New()
@@ -1325,21 +1334,21 @@ func TestRejectedRegistrationLeavesExistingTaskIntact(t *testing.T) {
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { runs.Add(1); return nil },
+			func(ctx context.Context, inv *s.Invocation) error { runs.Add(1); return nil },
 			s.WithIntervalSchedule(time.Second),
 			s.WithID("a"),
-			s.WithCancelCallback(func(ctx context.Context) { cancels.Add(1) }),
+			s.WithRemovedCallback(func(ctx context.Context) { cancels.Add(1) }),
 		))
 
 		err := scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error { return nil },
+			func(ctx context.Context, inv *s.Invocation) error { return nil },
 			s.WithIntervalSchedule(0),
 			s.WithID("a"),
 		)
 		assert.ErrorIs(t, err, s.ErrInvalidSchedule)
 
 		tickXSeconds(3 * time.Second)
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		assert.Equal(t, int32(3), runs.Load(), "original task keeps running on its schedule")
 		assert.Equal(t, int32(0), cancels.Load(), "original task is not cancelled")
@@ -1358,9 +1367,9 @@ type windowRecorder struct {
 }
 
 func (w *windowRecorder) task(runFor time.Duration) s.Task {
-	return func(ctx context.Context, meta s.TriggerMetadata) error {
+	return func(ctx context.Context, inv *s.Invocation) error {
 		w.mu.Lock()
-		w.runs = append(w.runs, recordedWindow{meta.TriggerWindowStart, meta.TriggerWindowEnd, time.Now()})
+		w.runs = append(w.runs, recordedWindow{inv.Window().Start, inv.Window().End, time.Now()})
 		w.mu.Unlock()
 		time.Sleep(runFor)
 		return nil
@@ -1381,14 +1390,14 @@ func TestFirstWindowOfTaskRegisteredBeforeStartBeginsAtStart(t *testing.T) {
 		var cancels atomic.Int32
 
 		assert.NoError(t, scheduler.RegisterTask(rec.task(0), s.WithIntervalSchedule(10*time.Second), s.WithID("idle"),
-			s.WithCancelCallback(func(context.Context) { cancels.Add(1) })))
+			s.WithSkipCallback(func(context.Context, s.InvocationInfo) { cancels.Add(1) })))
 
 		time.Sleep(time.Minute)
 		start := time.Now()
 		assert.NoError(t, scheduler.Start(t.Context()))
 		time.Sleep(10*time.Second + time.Millisecond)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
 		if assert.Len(t, runs, 1) {
@@ -1407,12 +1416,14 @@ func TestWindowsStayOnGridWhenRunsStartLate(t *testing.T) {
 		origin := time.Now()
 
 		assert.NoError(t, scheduler.Start(t.Context()))
-		// Each run takes 12s, so every following run starts after its window ended.
-		assert.NoError(t, scheduler.RegisterTask(rec.task(12*time.Second), s.WithIntervalSchedule(10*time.Second), s.WithID("late")))
+		// Each run takes 12s, so every following run starts after its window ended. MaxDrift is large enough that the
+		// accumulating lag never causes a skip.
+		assert.NoError(t, scheduler.RegisterTask(rec.task(12*time.Second), s.WithIntervalSchedule(10*time.Second), s.WithID("late"),
+			s.WithMaxDrift(24*time.Hour)))
 
 		time.Sleep(100*12*time.Second + 20*time.Second)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
 		if assert.GreaterOrEqual(t, len(runs), 100) {
@@ -1454,7 +1465,7 @@ func TestScheduleReferenceTimeIsPreviousWindowEnd(t *testing.T) {
 
 		time.Sleep(60 * time.Second)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
 		sch.mu.Lock()
@@ -1468,29 +1479,38 @@ func TestScheduleReferenceTimeIsPreviousWindowEnd(t *testing.T) {
 	})
 }
 
-func TestLongRunningTaskIsNotCancelled(t *testing.T) {
+func TestOverrunBeyondMaxDriftIsSkippedAndMerged(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		scheduler := s.New()
 		rec := &windowRecorder{}
-		var cancels atomic.Int32
+		var mu sync.Mutex
+		var skipTimes []time.Duration
 		origin := time.Now()
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(rec.task(25*time.Second), s.WithIntervalSchedule(10*time.Second), s.WithID("slow"),
 			s.WithMaxDrift(time.Second),
-			s.WithCancelCallback(func(context.Context) { cancels.Add(1) })))
+			s.WithSkipCallback(func(context.Context, s.InvocationInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				skipTimes = append(skipTimes, time.Since(origin))
+			})))
 
-		time.Sleep(36 * time.Second)
+		time.Sleep(41 * time.Second)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
-		assert.Equal(t, int32(0), cancels.Load(), "a long run must not cancel its successor")
+		mu.Lock()
+		defer mu.Unlock()
+		// The first run (window [0s,10s)) starts at 10s and ends at 35s. The run for window [10s,20s) would start
+		// 15s late, which exceeds MaxDrift, so it is skipped and merged into the window ending at the next grid point.
+		assert.Equal(t, []time.Duration{35 * time.Second}, skipTimes, "one skip, decided when the long run returns")
 		if assert.Len(t, runs, 2) {
-			assert.True(t, origin.Add(10*time.Second).Equal(runs[1].start), "second window starts at the first window's end")
-			assert.True(t, origin.Add(20*time.Second).Equal(runs[1].end), "second window spans one interval")
-			assert.True(t, origin.Add(35*time.Second).Equal(runs[1].ran), "second run starts right after the first finishes (10s + 25s)")
+			assert.True(t, origin.Add(10*time.Second).Equal(runs[1].start), "merged window starts at the skipped window's start")
+			assert.True(t, origin.Add(40*time.Second).Equal(runs[1].end), "merged window ends at the next grid point after the skip")
+			assert.True(t, origin.Add(40*time.Second).Equal(runs[1].ran), "merged run fires at its grid time")
 		}
 	})
 }
@@ -1519,9 +1539,9 @@ func TestLateRunIsCancelledAndMergedIntoNextWindow(t *testing.T) {
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(rec.task(0), s.WithIntervalSchedule(10*time.Second), s.WithID("task"),
 			s.WithMaxDrift(5*time.Second),
-			s.WithCancelCallback(func(context.Context) { cancels.Add(1) })))
+			s.WithSkipCallback(func(context.Context, s.InvocationInfo) { cancels.Add(1) })))
 		// Runs at 19s; rescheduling it blocks the main loop until 27s, so the task's 20s timer is handled at 27s.
-		assert.NoError(t, scheduler.RegisterTask(func(context.Context, s.TriggerMetadata) error { return nil },
+		assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { return nil },
 			blockingOnceSchedule{first: 19 * time.Second, block: 8 * time.Second}, s.WithID("blocker"), s.WithMaxDrift(time.Hour)))
 
 		time.Sleep(29 * time.Second)
@@ -1531,7 +1551,7 @@ func TestLateRunIsCancelledAndMergedIntoNextWindow(t *testing.T) {
 
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
 		if assert.Len(t, runs, 2) {
@@ -1554,10 +1574,10 @@ func TestRestartAfterLongStopMergesMissedWindows(t *testing.T) {
 		assert.NoError(t, scheduler.Start(t.Context()))
 		assert.NoError(t, scheduler.RegisterTask(rec.task(0), s.WithIntervalSchedule(10*time.Second), s.WithID("task"),
 			s.WithMaxDrift(5*time.Second),
-			s.WithCancelCallback(func(context.Context) { cancels.Add(1) })))
+			s.WithSkipCallback(func(context.Context, s.InvocationInfo) { cancels.Add(1) })))
 
 		time.Sleep(15 * time.Second)
-		assert.NoError(t, scheduler.Stop())
+		assert.NoError(t, scheduler.Stop(context.Background()))
 		time.Sleep(68 * time.Second) // now 83s
 		assert.NoError(t, scheduler.Start(t.Context()))
 		synctest.Wait()
@@ -1567,7 +1587,7 @@ func TestRestartAfterLongStopMergesMissedWindows(t *testing.T) {
 
 		time.Sleep(17*time.Second + time.Millisecond) // now 100s
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		runs := rec.get()
 		if assert.Len(t, runs, 3) {
@@ -1583,7 +1603,7 @@ func TestRestartAfterLongStopMergesMissedWindows(t *testing.T) {
 
 // deadlineRecorder records the deadline of each run's context relative to the run start.
 func deadlineRecorder(mu *sync.Mutex, deadlines *[]*time.Duration, block bool) s.Task {
-	return func(ctx context.Context, meta s.TriggerMetadata) error {
+	return func(ctx context.Context, inv *s.Invocation) error {
 		start := time.Now()
 		var d *time.Duration
 		if dl, ok := ctx.Deadline(); ok {
@@ -1627,7 +1647,7 @@ func TestTaskTimeouts(t *testing.T) {
 				assert.NoError(t, scheduler.RegisterTask(deadlineRecorder(&mu, &deadlines, false), s.WithIntervalSchedule(time.Second), opts...))
 
 				tickXSeconds(time.Second)
-				scheduler.Stop()
+				scheduler.Stop(context.Background())
 
 				mu.Lock()
 				defer mu.Unlock()
@@ -1654,7 +1674,7 @@ func TestTaskTimeoutCancelsRun(t *testing.T) {
 		assert.NoError(t, scheduler.Start(t.Context()))
 		start := time.Now()
 		assert.NoError(t, scheduler.RegisterTask(
-			func(ctx context.Context, meta s.TriggerMetadata) error {
+			func(ctx context.Context, inv *s.Invocation) error {
 				<-ctx.Done()
 				mu.Lock()
 				if ended.IsZero() {
@@ -1664,7 +1684,7 @@ func TestTaskTimeoutCancelsRun(t *testing.T) {
 				return ctx.Err()
 			},
 			s.WithIntervalSchedule(time.Second), s.WithID("slow"),
-			s.WithErrorCallback(func(ctx context.Context, err error) {
+			s.WithErrorCallback(func(ctx context.Context, inv s.InvocationInfo, err error) {
 				mu.Lock()
 				if gotErr == nil {
 					gotErr = err
@@ -1675,7 +1695,7 @@ func TestTaskTimeoutCancelsRun(t *testing.T) {
 
 		time.Sleep(7 * time.Second)
 		synctest.Wait()
-		scheduler.Stop()
+		scheduler.Stop(context.Background())
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -1714,9 +1734,9 @@ func TestScheduleTimeouts(t *testing.T) {
 			scheduler := s.New()
 			sch := &ctxSchedule{}
 			assert.NoError(t, scheduler.Start(t.Context()))
-			assert.NoError(t, scheduler.RegisterTask(func(context.Context, s.TriggerMetadata) error { return nil }, sch, s.WithID("t")))
+			assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { return nil }, sch, s.WithID("t")))
 			synctest.Wait()
-			scheduler.Stop()
+			scheduler.Stop(context.Background())
 
 			sch.mu.Lock()
 			defer sch.mu.Unlock()
@@ -1733,12 +1753,12 @@ func TestScheduleTimeouts(t *testing.T) {
 			sch := &ctxSchedule{}
 			var runs, canary atomic.Int32
 			assert.NoError(t, scheduler.Start(t.Context()))
-			assert.NoError(t, scheduler.RegisterTask(func(context.Context, s.TriggerMetadata) error { runs.Add(1); return nil }, sch, s.WithID("t")))
-			assert.NoError(t, scheduler.RegisterTask(func(context.Context, s.TriggerMetadata) error { canary.Add(1); return nil },
+			assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { runs.Add(1); return nil }, sch, s.WithID("t")))
+			assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { canary.Add(1); return nil },
 				s.WithIntervalSchedule(time.Second), s.WithID("canary")))
 
 			tickXSeconds(10 * time.Second)
-			scheduler.Stop()
+			scheduler.Stop(context.Background())
 
 			sch.mu.Lock()
 			defer sch.mu.Unlock()
@@ -1754,9 +1774,9 @@ func TestScheduleTimeouts(t *testing.T) {
 			scheduler := s.New(s.WithScheduleTimeout(0))
 			sch := &ctxSchedule{}
 			assert.NoError(t, scheduler.Start(t.Context()))
-			assert.NoError(t, scheduler.RegisterTask(func(context.Context, s.TriggerMetadata) error { return nil }, sch, s.WithID("t")))
+			assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { return nil }, sch, s.WithID("t")))
 			synctest.Wait()
-			scheduler.Stop()
+			scheduler.Stop(context.Background())
 
 			sch.mu.Lock()
 			defer sch.mu.Unlock()
@@ -1766,3 +1786,424 @@ func TestScheduleTimeouts(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestEmptyIDTaskRuns(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		var runs atomic.Int32
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { runs.Add(1); return nil },
+			s.WithIntervalSchedule(time.Second), s.WithID("")))
+
+		tickXSeconds(3 * time.Second)
+		scheduler.Stop(context.Background())
+
+		assert.Equal(t, int32(3), runs.Load())
+		assert.Len(t, scheduler.ScheduledTasks(), 1)
+	})
+}
+
+func TestTasksWithoutIDDoNotReplaceEachOther(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		var a, b atomic.Int32
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { a.Add(1); return nil }, s.WithIntervalSchedule(time.Second)))
+		assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { b.Add(1); return nil }, s.WithIntervalSchedule(time.Second)))
+
+		tickXSeconds(3 * time.Second)
+		scheduler.Stop(context.Background())
+
+		assert.Equal(t, int32(3), a.Load())
+		assert.Equal(t, int32(3), b.Load())
+		assert.Len(t, scheduler.ScheduledTasks(), 2)
+	})
+}
+
+func TestSkipCallbackReceivesSkippedRunMetadata(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		rec := &windowRecorder{}
+		var mu sync.Mutex
+		var skipped []invView
+		var removed atomic.Int32
+		origin := time.Now()
+
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(rec.task(0), s.WithIntervalSchedule(10*time.Second), s.WithID("task"),
+			s.WithMaxDrift(5*time.Second),
+			s.WithSkipCallback(func(ctx context.Context, inv s.InvocationInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				skipped = append(skipped, view(inv))
+			}),
+			s.WithRemovedCallback(func(context.Context) { removed.Add(1) })))
+		// Rescheduling this task blocks the main loop until 27s, so the 20s timer is handled late.
+		assert.NoError(t, scheduler.RegisterTask(func(context.Context, *s.Invocation) error { return nil },
+			blockingOnceSchedule{first: 19 * time.Second, block: 8 * time.Second}, s.WithID("blocker"), s.WithMaxDrift(time.Hour)))
+
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		scheduler.Stop(context.Background())
+
+		mu.Lock()
+		defer mu.Unlock()
+		if assert.Len(t, skipped, 1) {
+			m := skipped[0]
+			assert.True(t, origin.Add(10*time.Second).Equal(m.Window.Start), "window start %s", m.Window.Start.Sub(origin))
+			assert.True(t, origin.Add(20*time.Second).Equal(m.Window.End), "window end %s", m.Window.End.Sub(origin))
+			assert.True(t, origin.Add(20*time.Second).Equal(m.Expected), "expected %s", m.Expected.Sub(origin))
+			assert.True(t, origin.Add(27*time.Second).Equal(m.Started), "actual (skip time) %s", m.Started.Sub(origin))
+		}
+		assert.Equal(t, int32(0), removed.Load(), "a drift skip must not call the removed callback")
+	})
+}
+
+func TestRemovingOrReplacingTaskDoesNotCallSkipCallback(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		var skips, removed atomic.Int32
+		register := func(id string) error {
+			return scheduler.RegisterTask(
+				func(context.Context, *s.Invocation) error { return nil },
+				s.WithIntervalSchedule(time.Second), s.WithID(id),
+				s.WithSkipCallback(func(context.Context, s.InvocationInfo) { skips.Add(1) }),
+				s.WithRemovedCallback(func(context.Context) { removed.Add(1) }))
+		}
+
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, register("replaced"))
+		assert.NoError(t, register("removed"))
+		tickXSeconds(time.Second)
+
+		assert.NoError(t, register("replaced")) // replaces
+		assert.NoError(t, scheduler.RemoveTask(context.Background(), "removed"))
+		synctest.Wait()
+		scheduler.Stop(context.Background())
+
+		assert.Equal(t, int32(2), removed.Load(), "replacement and removal each call the removed callback once")
+		assert.Equal(t, int32(0), skips.Load(), "replacement and removal must not call the skip callback")
+	})
+}
+
+func TestDriftIsMeasuredFromWindowEnd(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		origin := time.Now()
+		at := func() time.Duration { return time.Since(origin) }
+		durs := []time.Duration{7500 * time.Millisecond, 12500 * time.Millisecond, time.Second, 19 * time.Second}
+		type run struct{ start, windowStart, windowEnd time.Duration }
+		var mu sync.Mutex
+		var runs []run
+		var skips []invView
+		var skipTimes []time.Duration
+		next := 0
+
+		scheduler := s.New()
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(
+			func(ctx context.Context, inv *s.Invocation) error {
+				mu.Lock()
+				d := durs[next%len(durs)]
+				next++
+				runs = append(runs, run{at(), inv.Window().Start.Sub(origin), inv.Window().End.Sub(origin)})
+				mu.Unlock()
+				time.Sleep(d)
+				return nil
+			},
+			s.WithIntervalSchedule(10*time.Second), s.WithID("t"), s.WithMaxDrift(5*time.Second),
+			s.WithSkipCallback(func(ctx context.Context, inv s.InvocationInfo) {
+				mu.Lock()
+				defer mu.Unlock()
+				skips = append(skips, view(inv))
+				skipTimes = append(skipTimes, at())
+			}),
+		))
+
+		time.Sleep(61 * time.Second)
+		synctest.Wait()
+		scheduler.Stop(context.Background())
+
+		mu.Lock()
+		defer mu.Unlock()
+		// 7.5s run at 10s; 12.5s run at 20s; window [20s,30s) is 2.5s late (within MaxDrift) and starts at 32.5s;
+		// 1s run; 19s run at 40s ends at 59s; window [40s,50s) is 9s late and is skipped.
+		want := []run{
+			{10 * time.Second, 0, 10 * time.Second},
+			{20 * time.Second, 10 * time.Second, 20 * time.Second},
+			{32500 * time.Millisecond, 20 * time.Second, 30 * time.Second},
+			{40 * time.Second, 30 * time.Second, 40 * time.Second},
+			{60 * time.Second, 40 * time.Second, 60 * time.Second},
+		}
+		assert.Equal(t, want, runs)
+		if assert.Len(t, skips, 1, "exactly one skip callback") {
+			assert.Equal(t, 59*time.Second, skipTimes[0])
+			assert.Equal(t, 40*time.Second, skips[0].Window.Start.Sub(origin))
+			assert.Equal(t, 50*time.Second, skips[0].Window.End.Sub(origin))
+			assert.Equal(t, 50*time.Second, skips[0].Expected.Sub(origin))
+		}
+	})
+}
+
+func TestTaskInspectionLifecycle(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		origin := time.Now()
+		rel := func(ts time.Time) time.Duration { return ts.Sub(origin) }
+
+		assert.NoError(t, scheduler.RegisterTask(
+			func(ctx context.Context, inv *s.Invocation) error { time.Sleep(5 * time.Second); return nil },
+			s.WithIntervalSchedule(10*time.Second), s.WithID("job")))
+
+		info, ok := scheduler.Task("job")
+		assert.True(t, ok)
+		assert.Equal(t, "job", info.ID)
+		assert.True(t, info.NextRunTime.IsZero(), "not scheduled before Start")
+		assert.Zero(t, info.Count)
+		assert.False(t, info.Running)
+
+		assert.NoError(t, scheduler.Start(t.Context()))
+		synctest.Wait()
+		info, _ = scheduler.Task("job")
+		assert.Equal(t, 10*time.Second, rel(info.NextRunTime), "waiting for the first window to end")
+		assert.Equal(t, time.Duration(0), rel(info.Window.Start))
+		assert.Equal(t, 10*time.Second, rel(info.Window.End))
+		assert.False(t, info.Running)
+
+		time.Sleep(12 * time.Second) // 12s: run in progress (10s-15s)
+		synctest.Wait()
+		info, _ = scheduler.Task("job")
+		assert.True(t, info.Running)
+		assert.True(t, info.NextRunTime.IsZero(), "next run unknown while running")
+		assert.Equal(t, 10*time.Second, rel(info.Window.End), "window of the executing run")
+		assert.Zero(t, info.Count, "run not finished yet")
+
+		time.Sleep(4 * time.Second) // 16s: finished
+		synctest.Wait()
+		info, _ = scheduler.Task("job")
+		assert.False(t, info.Running)
+		assert.Equal(t, 1, info.Count)
+		assert.Equal(t, 1, info.SuccessfulCount)
+		assert.Equal(t, 0, info.ErrorCount)
+		assert.Equal(t, 10*time.Second, rel(info.LastRunTime))
+		assert.Equal(t, 10*time.Second, rel(info.LastSuccessfulRunTime))
+		assert.True(t, info.LastErroredRunTime.IsZero())
+		assert.Equal(t, 20*time.Second, rel(info.NextRunTime))
+		assert.Equal(t, 10*time.Second, rel(info.Window.Start))
+		assert.Equal(t, 20*time.Second, rel(info.Window.End))
+
+		scheduler.Stop(context.Background())
+		info, _ = scheduler.Task("job")
+		assert.True(t, info.NextRunTime.IsZero(), "nothing pending after Stop")
+		assert.False(t, info.Running)
+		assert.Equal(t, 1, info.Count, "counts are kept")
+	})
+}
+
+func TestTaskInspectionUnknownTask(t *testing.T) {
+	t.Parallel()
+	scheduler := s.New()
+	info, ok := scheduler.Task("nope")
+	assert.False(t, ok)
+	assert.Equal(t, s.TaskInfo{}, info)
+}
+
+func TestTaskInspectionErroredRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		origin := time.Now()
+		boom := errors.New("boom")
+
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(
+			func(ctx context.Context, inv *s.Invocation) error { return boom },
+			s.WithIntervalSchedule(10*time.Second), s.WithID("failing")))
+
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		info, _ := scheduler.Task("failing")
+		assert.Equal(t, 1, info.Count)
+		assert.Equal(t, 1, info.ErrorCount)
+		assert.Equal(t, 0, info.SuccessfulCount)
+		assert.Equal(t, boom, info.LastError)
+		assert.Equal(t, 10*time.Second, info.LastErroredRunTime.Sub(origin))
+		assert.True(t, info.LastSuccessfulRunTime.IsZero())
+		scheduler.Stop(context.Background())
+	})
+}
+
+func TestTaskInspectionScheduleError(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(
+			func(ctx context.Context, inv *s.Invocation) error { return nil },
+			errorSchedule{}, s.WithID("broken")))
+		synctest.Wait()
+
+		info, ok := scheduler.Task("broken")
+		assert.True(t, ok)
+		assert.True(t, info.NextRunTime.IsZero(), "a task whose schedule fails has no next run")
+		scheduler.Stop(context.Background())
+	})
+}
+
+func TestScheduledTasksAreSortedAndIncludeGeneratedIDs(t *testing.T) {
+	t.Parallel()
+	scheduler := s.New()
+	okTask := func(ctx context.Context, inv *s.Invocation) error { return nil }
+	for _, id := range []string{"charlie", "alpha", "bravo"} {
+		assert.NoError(t, scheduler.RegisterTask(okTask, s.WithIntervalSchedule(time.Second), s.WithID(id)))
+	}
+	assert.NoError(t, scheduler.RegisterTask(okTask, s.WithIntervalSchedule(time.Second)))
+
+	infos := scheduler.ScheduledTasks()
+	if assert.Len(t, infos, 4) {
+		ids := make([]string, len(infos))
+		for i, info := range infos {
+			ids[i] = info.ID
+		}
+		assert.True(t, sort.StringsAreSorted(ids), "ordered by ID: %v", ids)
+		generated := ids[len(ids)-1] // "task-..." sorts after "charlie"
+		assert.True(t, strings.HasPrefix(generated, "task-"))
+
+		info, ok := scheduler.Task(generated)
+		assert.True(t, ok, "a generated ID can be used for lookup")
+		assert.Equal(t, generated, info.ID)
+		assert.NoError(t, scheduler.RemoveTask(context.Background(), generated), "and for removal")
+		assert.Len(t, scheduler.ScheduledTasks(), 3)
+	}
+}
+
+func TestTaskInfoSnapshotIsIsolated(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		scheduler := s.New()
+		assert.NoError(t, scheduler.Start(t.Context()))
+		assert.NoError(t, scheduler.RegisterTask(
+			func(ctx context.Context, inv *s.Invocation) error { return nil },
+			s.WithIntervalSchedule(10*time.Second), s.WithID("job")))
+
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		first, _ := scheduler.Task("job")
+		assert.Equal(t, 1, first.Count)
+
+		first.Count = 99 // mutating a snapshot must not affect the scheduler
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		second, _ := scheduler.Task("job")
+		assert.Equal(t, 2, second.Count)
+		assert.Equal(t, 99, first.Count, "an earlier snapshot is unchanged by later runs")
+		scheduler.Stop(context.Background())
+	})
+}
+
+func TestTaskInspectionIsRaceFreeDuringStartStopAndRuns(t *testing.T) {
+	scheduler := s.New()
+	okTask := func(ctx context.Context, inv *s.Invocation) error { return nil }
+	for i := range 5 {
+		assert.NoError(t, scheduler.RegisterTask(okTask, s.WithIntervalSchedule(time.Millisecond), s.WithID(fmt.Sprintf("t%d", i))))
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, info := range scheduler.ScheduledTasks() {
+					_ = info.Count + info.ErrorCount
+				}
+				_, _ = scheduler.Task("t0")
+			}
+		}()
+	}
+
+	for range 5 {
+		assert.NoError(t, scheduler.Start(t.Context()))
+		time.Sleep(30 * time.Millisecond)
+		assert.NoError(t, scheduler.Stop(context.Background()))
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestStartStopRegisterRemoveAreRaceFree(t *testing.T) {
+	scheduler := s.New()
+	okTask := func(ctx context.Context, inv *s.Invocation) error { return nil }
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for g := range 2 { // concurrent lifecycle callers; errors for "already running/stopped" are expected
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = scheduler.Start(context.Background())
+				time.Sleep(time.Duration(g+1) * time.Millisecond)
+				_ = scheduler.Stop(context.Background())
+			}
+		}()
+	}
+	for g := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				id := fmt.Sprintf("r%d-%d", g, i%3)
+				_ = scheduler.RegisterTask(okTask, s.WithIntervalSchedule(time.Millisecond), s.WithID(id),
+					s.WithRemovedCallback(func(context.Context) {}))
+				_ = scheduler.RemoveTask(context.Background(), id)
+			}
+		}()
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	assert.NoError(t, scheduler.Stop(context.Background()))
+}
+
+func TestTaskInfoPriority(t *testing.T) {
+	t.Parallel()
+	scheduler := s.New()
+	noop := s.SimpleTask(func(ctx context.Context) error { return nil })
+
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("default")))
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("neg"), s.WithPriority(-5)))
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("rep"), s.WithPriority(1)))
+
+	info, _ := scheduler.Task("default")
+	assert.Equal(t, 0, info.Priority)
+	assert.False(t, info.Queued)
+	info, _ = scheduler.Task("neg")
+	assert.Equal(t, -5, info.Priority)
+
+	assert.NoError(t, scheduler.RegisterTask(noop, s.WithIntervalSchedule(time.Hour), s.WithID("rep"), s.WithPriority(7)))
+	info, _ = scheduler.Task("rep")
+	assert.Equal(t, 7, info.Priority)
+}

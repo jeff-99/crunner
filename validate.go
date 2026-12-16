@@ -57,14 +57,41 @@ func validateRegistration(task Task, schedule Schedule, opts SchedulingOptions) 
 	if opts.Backfill && opts.NotBefore == nil {
 		errs = append(errs, fmt.Errorf("%w: backfill requires notBefore", ErrInvalidOption))
 	}
+	if opts.MaxRuns != nil && *opts.MaxRuns <= 0 {
+		errs = append(errs, fmt.Errorf("%w: maxRuns must be > 0, got %d", ErrInvalidOption, *opts.MaxRuns))
+	}
 	if opts.OnSuccess != nil && *opts.OnSuccess == nil {
 		errs = append(errs, fmt.Errorf("%w: success callback must not be nil", ErrInvalidOption))
 	}
 	if opts.OnError != nil && *opts.OnError == nil {
 		errs = append(errs, fmt.Errorf("%w: error callback must not be nil", ErrInvalidOption))
 	}
-	if opts.OnCancel != nil && *opts.OnCancel == nil {
-		errs = append(errs, fmt.Errorf("%w: cancel callback must not be nil", ErrInvalidOption))
+	if opts.OnSkip != nil && *opts.OnSkip == nil {
+		errs = append(errs, fmt.Errorf("%w: skip callback must not be nil", ErrInvalidOption))
+	}
+	if opts.OnRemoved != nil && *opts.OnRemoved == nil {
+		errs = append(errs, fmt.Errorf("%w: removed callback must not be nil", ErrInvalidOption))
+	}
+	if opts.OnCompleted != nil && *opts.OnCompleted == nil {
+		errs = append(errs, fmt.Errorf("%w: completed callback must not be nil", ErrInvalidOption))
+	}
+
+	if p := opts.Retry; p != nil {
+		if p.MaxRetries < 1 {
+			errs = append(errs, fmt.Errorf("%w: retry maxRetries must be >= 1, got %d", ErrInvalidOption, p.MaxRetries))
+		}
+		if p.InitialDelay <= 0 {
+			errs = append(errs, fmt.Errorf("%w: retry initialDelay must be > 0, got %s", ErrInvalidOption, p.InitialDelay))
+		}
+		if p.Multiplier < 0 || (p.Multiplier > 0 && p.Multiplier < 1) {
+			errs = append(errs, fmt.Errorf("%w: retry multiplier must be 0 or >= 1, got %v", ErrInvalidOption, p.Multiplier))
+		}
+		if p.MaxDelay < 0 {
+			errs = append(errs, fmt.Errorf("%w: retry maxDelay must be >= 0, got %s", ErrInvalidOption, p.MaxDelay))
+		}
+		if p.InitialDelay >= opts.MaxDrift {
+			errs = append(errs, fmt.Errorf("%w: retry initialDelay (%s) must be less than maxDrift (%s)", ErrInvalidOption, p.InitialDelay, opts.MaxDrift))
+		}
 	}
 
 	return errors.Join(errs...)
