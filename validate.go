@@ -57,6 +57,9 @@ func validateRegistration(task Task, schedule Schedule, opts SchedulingOptions) 
 	if opts.Backfill && opts.NotBefore == nil {
 		errs = append(errs, fmt.Errorf("%w: backfill requires notBefore", ErrInvalidOption))
 	}
+	if opts.MaxRuns != nil && *opts.MaxRuns <= 0 {
+		errs = append(errs, fmt.Errorf("%w: maxRuns must be > 0, got %d", ErrInvalidOption, *opts.MaxRuns))
+	}
 	if opts.OnSuccess != nil && *opts.OnSuccess == nil {
 		errs = append(errs, fmt.Errorf("%w: success callback must not be nil", ErrInvalidOption))
 	}
@@ -68,6 +71,9 @@ func validateRegistration(task Task, schedule Schedule, opts SchedulingOptions) 
 	}
 	if opts.OnRemoved != nil && *opts.OnRemoved == nil {
 		errs = append(errs, fmt.Errorf("%w: removed callback must not be nil", ErrInvalidOption))
+	}
+	if opts.OnCompleted != nil && *opts.OnCompleted == nil {
+		errs = append(errs, fmt.Errorf("%w: completed callback must not be nil", ErrInvalidOption))
 	}
 
 	return errors.Join(errs...)

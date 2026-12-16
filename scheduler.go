@@ -124,19 +124,49 @@ type (
 	SuspendCallback func(ctx context.Context, inv InvocationInfo, err error)
 	// RemovedCallback is called when a task is removed or replaced and will therefore never run again.
 	RemovedCallback func(ctx context.Context)
+	// CompletedCallback is called when the scheduler completes a task because it reached a run limit; see
+	// WithCompletedCallback. info is a snapshot of the task taken at completion.
+	CompletedCallback func(ctx context.Context, info TaskInfo, reason CompletionReason)
 )
+
+// CompletionReason is why the scheduler completed a task.
+type CompletionReason int
+
+const (
+	// CompletedMaxRuns means the task's run count reached its maximum (see WithMaxRuns).
+	CompletedMaxRuns CompletionReason = iota
+	// CompletedNotAfter means the task's next window would end after its NotAfter time (see WithNotAfter).
+	CompletedNotAfter
+	// CompletedScheduleExhausted means the task's schedule returned ErrNoMoreRuns, for example At.
+	CompletedScheduleExhausted
+)
+
+func (r CompletionReason) String() string {
+	switch r {
+	case CompletedMaxRuns:
+		return "max runs"
+	case CompletedNotAfter:
+		return "not after"
+	case CompletedScheduleExhausted:
+		return "schedule exhausted"
+	}
+	return fmt.Sprintf("CompletionReason(%d)", int(r))
+}
 
 type SchedulingOptions struct {
 	MaxDrift  time.Duration
 	NotAfter  *time.Time
 	NotBefore *time.Time
 	Backfill  bool
+	// MaxRuns completes the task once its persisted run count reaches it; nil means no limit. See WithMaxRuns.
+	MaxRuns *int
 
-	ID        string
-	OnSuccess *SuccessCallback
-	OnError   *ErrorCallback
-	OnSkip    *SkipCallback
-	OnRemoved *RemovedCallback
+	ID          string
+	OnSuccess   *SuccessCallback
+	OnError     *ErrorCallback
+	OnSkip      *SkipCallback
+	OnRemoved   *RemovedCallback
+	OnCompleted *CompletedCallback
 
 	// Timeout overrides the scheduler's task timeout for this task; nil inherits it.
 	Timeout *time.Duration
@@ -177,9 +207,27 @@ func WithMaxDrift(d time.Duration) SchedulingOption {
 	}
 }
 
+// WithNotAfter completes the task instead of running a window that ends after t; a window ending exactly
+// at t still runs. It also bounds backfill. A window merged forward by a drift skip, a failed run or an
+// outage that ends after t is not run either, so the part of it before t is dropped. A run that has
+// already started is not cancelled. Completion keeps the task's saved state and run log (see
+// WithCompletedCallback), and registering the same ID again completes it again without running it, for
+// as long as the saved state and options still reach a limit.
 func WithNotAfter(t time.Time) SchedulingOption {
 	return func(o *SchedulingOptions) {
 		o.NotAfter = &t
+	}
+}
+
+// WithMaxRuns completes the task once it has run n times, counting successful and failed runs but not runs
+// skipped for drift. The count is the persisted one (see TaskState.Count), so the limit holds across restarts and
+// re-registrations; raising n on re-registration continues the task from its saved state. A failed run
+// counts, including each backfill retry of the same window. n must be positive. Completion keeps the
+// task's saved state and run log, and calls the completed callback (see WithCompletedCallback), not the
+// removed callback.
+func WithMaxRuns(n int) SchedulingOption {
+	return func(o *SchedulingOptions) {
+		o.MaxRuns = &n
 	}
 }
 
@@ -261,6 +309,20 @@ func WithSkipCallback(f SkipCallback) SchedulingOption {
 func WithRemovedCallback(f RemovedCallback) SchedulingOption {
 	return func(o *SchedulingOptions) {
 		o.OnRemoved = &f
+	}
+}
+
+// WithCompletedCallback sets a callback called each time the scheduler completes the task because of a run
+// limit (WithMaxRuns or WithNotAfter), with a snapshot of the task and the reason. Completion does not
+// delete the task's saved state or run log; this callback is where a host that wants them gone calls
+// StateStore.Delete. It is not called for a task that is removed or replaced, and the removed callback is
+// not called for a completed task. It runs asynchronously, never blocks scheduling, and Stop waits for it.
+//
+// A completed ID that is registered again, for example after a restart, completes again from its saved
+// state, so the callback fires again: it must be idempotent.
+func WithCompletedCallback(f CompletedCallback) SchedulingOption {
+	return func(o *SchedulingOptions) {
+		o.OnCompleted = &f
 	}
 }
 
@@ -484,10 +546,11 @@ type schedulingUnit struct {
 	seq              uint64
 	consecutiveSkips int
 
-	onError   *ErrorCallback
-	onSuccess *SuccessCallback
-	onSkip    *SkipCallback
-	onRemoved *RemovedCallback
+	onError     *ErrorCallback
+	onSuccess   *SuccessCallback
+	onSkip      *SkipCallback
+	onRemoved   *RemovedCallback
+	onCompleted *CompletedCallback
 
 	// snapshot of counts at last summary report (read/written only from mainLoop goroutine)
 	lastReportedCount        int
@@ -535,7 +598,7 @@ func (su *schedulingUnit) ID() string {
 // It returns an error, wrapping ErrInvalidTask, ErrInvalidSchedule and/or ErrInvalidOption, and registers
 // nothing (an existing task with the same ID is left untouched) when: the task or schedule is nil, an
 // interval is not positive, MaxDrift is negative, NotAfter is not after NotBefore, backfill is enabled
-// without NotBefore, or a callback is nil.
+// without NotBefore, MaxRuns is not positive, or a callback is nil.
 func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options ...SchedulingOption) error {
 	opts := WithDefaultOptions()
 	for _, opt := range options {
@@ -558,10 +621,11 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 		options:  opts,
 		meta:     &unitMeta{},
 
-		onSuccess: opts.OnSuccess,
-		onError:   opts.OnError,
-		onSkip:    opts.OnSkip,
-		onRemoved: opts.OnRemoved,
+		onSuccess:   opts.OnSuccess,
+		onError:     opts.OnError,
+		onSkip:      opts.OnSkip,
+		onRemoved:   opts.OnRemoved,
+		onCompleted: opts.OnCompleted,
 	}
 
 	newSchedulingUnit.publish()
@@ -627,6 +691,10 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	if !su.restored && !s.restore(ctx, su) {
 		return
 	}
+	if s.maxRunsReached(su) {
+		s.complete(su, CompletedMaxRuns)
+		return
+	}
 
 	isBackfill := su.options.Backfill && su.options.NotBefore != nil
 	now := time.Now()
@@ -660,11 +728,26 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 			triggerWindowEnd = next
 		}
 	}
+	if errors.Is(err, ErrNoMoreRuns) {
+		s.logger.Debug().Str("task", su.ID()).Msg("Schedule has no more runs")
+		s.complete(su, CompletedScheduleExhausted)
+		return
+	}
 	if err != nil {
 		s.logger.Error().Err(err).Str("task", su.ID()).Time("windowStart", triggerWindowStart).Msg("Failed to get next run time from schedule")
 		s.tel.recordScheduleFailure(schedCtx, su.ID(), err)
 		su.nextRun = time.Time{}
 		su.publish()
+		return
+	}
+
+	// A schedule that returned a time before the window start (a past one-time schedule) gets an empty window.
+	if triggerWindowEnd.Before(triggerWindowStart) {
+		triggerWindowStart = triggerWindowEnd
+	}
+
+	if su.options.NotAfter != nil && triggerWindowEnd.After(*su.options.NotAfter) {
+		s.complete(su, CompletedNotAfter)
 		return
 	}
 
@@ -909,7 +992,39 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 	}(su)
 }
 
-// handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
+// maxRunsReached reports whether the unit's run count has reached its maximum number of runs.
+func (s *internalScheduler) maxRunsReached(su *schedulingUnit) bool {
+	return su.options.MaxRuns != nil && su.meta.Count >= *su.options.MaxRuns
+}
+
+// complete ends a unit that reached a run limit: it stops its timer, drops it from the registered tasks and
+// calls the completed callback. It never touches the state store, so saved state and the run log stay. The
+// unit is only dropped, and the callback only called, if it is still the registered one: a task that was
+// replaced or removed in the meantime is left alone. It must be called on the main loop.
+func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason) {
+	su.nextRun = time.Time{}
+	su.publish()
+	s.release(su)
+	if !s.tasks.CompareAndDelete(su.ID(), su) {
+		s.logger.Trace().Str("task", su.ID()).Msg("Completed task was already removed or replaced")
+		return
+	}
+	s.logger.Info().Str("task", su.ID()).Stringer("reason", reason).Int("runs", su.meta.Count).Msg("Task completed; its saved state is kept")
+
+	if su.onCompleted == nil {
+		return
+	}
+	f := *su.onCompleted
+	info := snapshot(su)
+	ctx, cancel := context.WithCancel(s.currentCtx())
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		f(ctx, info, reason)
+	}()
+}
+
 // suspend stops scheduling a unit that failed too often and reports it to the suspend callback.
 func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
 	s.logger.Error().Err(err).Str("task", su.ID()).Int("failures", su.consecutiveFailures).Msg("Task suspended after too many consecutive failures; register it again to resume")
@@ -1009,6 +1124,7 @@ func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 	}
 }
 
+// handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
 func (s *internalScheduler) handleRunResult(r runResult) {
 	su := r.unit
 	now := r.start
@@ -1044,6 +1160,10 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		run.Error = r.err.Error()
 	}
 	s.record(su, run)
+	if s.maxRunsReached(su) {
+		s.complete(su, CompletedMaxRuns)
+		return
+	}
 	if r.err == nil {
 		s.scheduleTask(su)
 		return

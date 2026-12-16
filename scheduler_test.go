@@ -1261,6 +1261,7 @@ func TestRegisterTaskValidation(t *testing.T) {
 	var nilError s.ErrorCallback
 	var nilRemoved s.RemovedCallback
 	var nilSkip s.SkipCallback
+	var nilCompleted s.CompletedCallback
 
 	tests := map[string]struct {
 		task     s.Task
@@ -1281,6 +1282,9 @@ func TestRegisterTaskValidation(t *testing.T) {
 		"nil error callback":          {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithErrorCallback(nilError)}, []error{s.ErrInvalidOption}},
 		"nil skip callback":           {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithSkipCallback(nilSkip)}, []error{s.ErrInvalidOption}},
 		"nil removed callback":        {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithRemovedCallback(nilRemoved)}, []error{s.ErrInvalidOption}},
+		"zero max runs":               {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxRuns(0)}, []error{s.ErrInvalidOption}},
+		"negative max runs":           {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxRuns(-1)}, []error{s.ErrInvalidOption}},
+		"nil completed callback":      {okTask, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithCompletedCallback(nilCompleted)}, []error{s.ErrInvalidOption}},
 		"multiple problems":           {nil, s.WithIntervalSchedule(time.Second), []s.SchedulingOption{s.WithMaxDrift(-time.Second)}, []error{s.ErrInvalidTask, s.ErrInvalidOption}},
 		"all three kinds":             {nil, nil, []s.SchedulingOption{s.WithMaxDrift(-time.Second)}, []error{s.ErrInvalidTask, s.ErrInvalidSchedule, s.ErrInvalidOption}},
 	}
@@ -1311,7 +1315,8 @@ func TestRegisterTaskValidRegistrationsAreAccepted(t *testing.T) {
 		"valid range":    {s.WithNotBefore(now), s.WithNotAfter(now.Add(time.Hour))},
 		"backfill":       {s.WithNotBefore(now.Add(-time.Hour)), s.WithBackfill()},
 		"only not after": {s.WithNotAfter(now)},
-		"all callbacks":  {s.WithSuccessCallback(func(context.Context, s.InvocationInfo) {}), s.WithErrorCallback(func(context.Context, s.InvocationInfo, error) {}), s.WithSkipCallback(func(context.Context, s.InvocationInfo) {}), s.WithRemovedCallback(func(context.Context) {})},
+		"max runs":       {s.WithMaxRuns(1), s.WithCompletedCallback(func(context.Context, s.TaskInfo, s.CompletionReason) {})},
+		"all callbacks":  {s.WithSuccessCallback(func(context.Context, s.InvocationInfo) {}), s.WithErrorCallback(func(context.Context, s.InvocationInfo, error) {}), s.WithSkipCallback(func(context.Context, s.InvocationInfo) {}), s.WithRemovedCallback(func(context.Context) {}), s.WithCompletedCallback(func(context.Context, s.TaskInfo, s.CompletionReason) {})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scheduler := s.New()
