@@ -15,6 +15,6 @@ The scheduler SHALL emit an OpenTelemetry log record, in addition to its output 
 - **WHEN** a task is suspended after too many consecutive failures
 - **THEN** an error-severity record is emitted with the task ID, the consecutive failure count and the last error
 
-#### Scenario: Application logger unchanged
+#### Scenario: zerolog unchanged
 - **WHEN** a logger provider is supplied
 - **THEN** the `*slog.Logger` set with `WithLogger` still receives the same records (level, message and attributes) as without it
