@@ -37,7 +37,7 @@ func ExampleNewSQLiteStore() {
 			fmt.Println(label, "runs so far:", inv.Stats().Count)
 			close(done)
 			return nil
-		}, crunner.WithIntervalSchedule(50*time.Millisecond), crunner.WithID("report"))
+		}, crunner.Every(50*time.Millisecond), crunner.WithID("report"))
 		<-done
 		// Stop discards the result of a run that is still being recorded, so wait until it is saved.
 		for i := 0; i < 200; i++ {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -32,13 +33,93 @@ type Schedule interface {
 // restart or re-registration.
 var ErrNoMoreRuns = errors.New("schedule has no more runs")
 
-type cronSchedule struct {
-	Spec     string
-	Location *time.Location
-	schedule cron.Schedule
+// CronOption configures a cron schedule; see Cron.
+type CronOption func(*cronConfig)
+
+type cronConfig struct {
+	location    *time.Location
+	locationSet bool
+	seconds     bool
 }
 
-func ParseCron(spec string, includeSeconds bool) (cron.Schedule, error) {
+// WithLocation sets the time zone in which the cron expression is evaluated. A nil location means the
+// local time zone, which is also the default without this option. It cannot be combined with a CRON_TZ=
+// or TZ= prefix in the expression.
+func WithLocation(loc *time.Location) CronOption {
+	return func(c *cronConfig) {
+		c.location = loc
+		c.locationSet = true
+	}
+}
+
+// WithSeconds makes the cron expression take six fields, the first being seconds.
+func WithSeconds() CronOption {
+	return func(c *cronConfig) {
+		c.seconds = true
+	}
+}
+
+// CronSchedule is a schedule built from a cron expression; build one with Cron. Its exported fields
+// report what it was built from. Changing them does not re-parse the expression: build a new schedule
+// with Cron instead. A CronSchedule that was not built by Cron is rejected at registration.
+type CronSchedule struct {
+	// Spec is the cron expression, including any CRON_TZ= or TZ= prefix.
+	Spec string
+	// Location is the time zone the expression is evaluated in: the one from WithLocation or from the
+	// expression's prefix, or the local time zone.
+	Location *time.Location
+	// Seconds reports whether the expression has a leading seconds field (see WithSeconds).
+	Seconds bool
+
+	parsed cron.Schedule
+}
+
+// Cron returns a schedule that triggers on a standard 5-field cron expression, including @ descriptors
+// such as @daily, or on a 6-field expression with seconds when WithSeconds is given. The expression is
+// evaluated in the time zone set with WithLocation, or in the one named by a CRON_TZ= or TZ= prefix in
+// the expression, or else in the local time zone. Every next run, including the first, is computed in
+// that time zone. A prefix combined with WithLocation is an error, as is an invalid expression.
+func Cron(spec string, opts ...CronOption) (CronSchedule, error) {
+	var cfg cronConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	location := cfg.location
+	if location == nil {
+		location = time.Local
+	}
+	if prefixZone, ok := cronTimeZonePrefix(spec); ok {
+		if cfg.locationSet {
+			return CronSchedule{}, fmt.Errorf("invalid cron spec: time zone prefix %q conflicts with WithLocation(%s)", prefixZone, location)
+		}
+		loc, err := time.LoadLocation(prefixZone)
+		if err != nil {
+			return CronSchedule{}, fmt.Errorf("invalid cron spec: %w", err)
+		}
+		location = loc
+	}
+
+	parsed, err := parseCron(spec, cfg.seconds)
+	if err != nil {
+		return CronSchedule{}, err
+	}
+	return CronSchedule{Spec: spec, Location: location, Seconds: cfg.seconds, parsed: parsed}, nil
+}
+
+// cronTimeZonePrefix returns the time zone named by a leading CRON_TZ= or TZ= in spec.
+func cronTimeZonePrefix(spec string) (string, bool) {
+	spec = strings.TrimSpace(spec)
+	for _, prefix := range []string{"CRON_TZ=", "TZ="} {
+		if rest, ok := strings.CutPrefix(spec, prefix); ok {
+			zone, _, _ := strings.Cut(rest, " ")
+			return zone, true
+		}
+	}
+	return "", false
+}
+
+func parseCron(spec string, includeSeconds bool) (cron.Schedule, error) {
 	parseOpts := cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor
 	if includeSeconds {
 		parseOpts = cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor
@@ -53,49 +134,40 @@ func ParseCron(spec string, includeSeconds bool) (cron.Schedule, error) {
 	return schedule, nil
 }
 
-func WithCronSchedule(spec string, location *time.Location, includeSeconds bool) (cronSchedule, error) {
-	schedule, err := ParseCron(spec, includeSeconds)
-	if err != nil {
-		return cronSchedule{}, err
+// Next returns the first time after the reference time (lastRun, or schedulingStart for the first window)
+// that matches the expression.
+func (c CronSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
+	if c.parsed == nil {
+		return time.Time{}, errors.New("cron schedule is not initialised, use Cron")
 	}
-
-	if location == nil {
-		location = time.Local
-	}
-
-	return cronSchedule{
-		Spec:     spec,
-		Location: location,
-		schedule: schedule,
-	}, nil
-}
-
-func (c cronSchedule) Next(ctx context.Context, now time.Time, lastRun *time.Time) (time.Time, error) {
 	location := c.Location
 	if location == nil {
 		location = time.Local
 	}
 
-	base := now
+	base := schedulingStart
 	if lastRun != nil {
 		base = *lastRun
 	}
 
-	return c.schedule.Next(base.In(location)), nil
+	return c.parsed.Next(base.In(location)), nil
 }
 
-func (c cronSchedule) validate() error {
-	if c.schedule == nil {
-		return fmt.Errorf("cron schedule is not initialised, use WithCronSchedule")
+func (c CronSchedule) validate() error {
+	if c.parsed == nil {
+		return fmt.Errorf("cron schedule is not initialised, use Cron")
 	}
 	return nil
 }
 
-type intervalSchedule struct {
+// IntervalSchedule is a schedule whose windows are Interval long; build one with Every.
+type IntervalSchedule struct {
+	// Interval is the length of every window. It must be positive.
 	Interval time.Duration
 }
 
-func (i intervalSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
+// Next returns the reference time (lastRun, or schedulingStart for the first window) plus the interval.
+func (i IntervalSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
 	if lastRun == nil {
 		return schedulingStart.Add(i.Interval), nil
 	}
@@ -103,33 +175,36 @@ func (i intervalSchedule) Next(ctx context.Context, schedulingStart time.Time, l
 	return (*lastRun).Add(i.Interval), nil
 }
 
-func (i intervalSchedule) validate() error {
+func (i IntervalSchedule) validate() error {
 	if i.Interval <= 0 {
 		return fmt.Errorf("interval must be positive, got %s", i.Interval)
 	}
 	return nil
 }
 
-// WithIntervalSchedule returns a schedule whose windows are interval long: the next window ends at
-// the reference time (the previous window end) plus interval, or at the scheduling start plus
-// interval for the first window.
-func WithIntervalSchedule(interval time.Duration) intervalSchedule {
-	return intervalSchedule{Interval: interval}
+// Every returns a schedule whose windows are interval long: the next window ends at the reference time
+// (the previous window end) plus interval, or at the scheduling start plus interval for the first window.
+// A non-positive interval is rejected at registration with ErrInvalidSchedule.
+func Every(interval time.Duration) IntervalSchedule {
+	return IntervalSchedule{Interval: interval}
 }
 
-type oneTimeSchedule struct {
-	at time.Time
+// OnceSchedule is a schedule that triggers exactly once, at At; build one with At.
+type OnceSchedule struct {
+	// At is the end of the single window. It must not be the zero time.
+	At time.Time
 }
 
-func (o oneTimeSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
-	if lastRun != nil && !lastRun.Before(o.at) {
+// Next returns At, or ErrNoMoreRuns once the reference time has reached it.
+func (o OnceSchedule) Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error) {
+	if lastRun != nil && !lastRun.Before(o.At) {
 		return time.Time{}, ErrNoMoreRuns
 	}
-	return o.at, nil
+	return o.At, nil
 }
 
-func (o oneTimeSchedule) validate() error {
-	if o.at.IsZero() {
+func (o OnceSchedule) validate() error {
+	if o.At.IsZero() {
 		return fmt.Errorf("one-time schedule needs a time, got the zero time")
 	}
 	return nil
@@ -145,6 +220,6 @@ func (o oneTimeSchedule) validate() error {
 // was skipped, does not cover its window: it is not retried in the process, but runs again after a restart
 // or re-registration. Registering At(t2) with t2 after t under the same ID runs a window [t, t2).
 // A zero t is rejected at registration with ErrInvalidSchedule.
-func At(t time.Time) Schedule {
-	return oneTimeSchedule{at: t}
+func At(t time.Time) OnceSchedule {
+	return OnceSchedule{At: t}
 }

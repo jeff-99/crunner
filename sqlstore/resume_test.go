@@ -40,7 +40,7 @@ func TestSchedulerResumesFromTheDatabase(t *testing.T) {
 			firstWindows = append(firstWindows, window(inv))
 			mu.Unlock()
 			return nil
-		}, crunner.WithIntervalSchedule(time.Hour), options...))
+		}, crunner.Every(time.Hour), options...))
 		select {
 		case <-reached:
 		case <-time.After(30 * time.Second):
@@ -60,7 +60,7 @@ func TestSchedulerResumesFromTheDatabase(t *testing.T) {
 		require.NoError(t, second.RegisterTask(func(ctx context.Context, inv *crunner.Invocation) error {
 			once.Do(func() { resumed <- window(inv) })
 			return nil
-		}, crunner.WithIntervalSchedule(time.Hour), options...))
+		}, crunner.Every(time.Hour), options...))
 		select {
 		case w := <-resumed:
 			assert.Equal(t, 3, w, "the cut-off window runs again")

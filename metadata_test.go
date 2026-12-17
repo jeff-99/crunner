@@ -119,9 +119,9 @@ func TestAnnotationsAreRecorded(t *testing.T) {
 		recs := annotated(store, "t")
 		if assert.GreaterOrEqual(t, len(recs), 4) {
 			assert.Equal(t, map[string]string{"export_id": "x-1b"}, recs[0].Annotations, "a later value replaces an earlier one")
-			assert.Equal(t, s.Succeeded, recs[0].Outcome)
+			assert.Equal(t, s.OutcomeSucceeded, recs[0].Outcome)
 			assert.Equal(t, map[string]string{"export_id": "x-2"}, recs[1].Annotations, "kept on failure")
-			assert.Equal(t, s.Failed, recs[1].Outcome)
+			assert.Equal(t, s.OutcomeFailed, recs[1].Outcome)
 			assert.Equal(t, map[string]string{"export_id": "x-3"}, recs[2].Annotations, "kept on panic")
 			assert.Empty(t, recs[3].Annotations, "the next invocation starts empty")
 			for _, r := range recs {

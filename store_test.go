@@ -147,7 +147,7 @@ func TestResumeAfterProcessRestart(t *testing.T) {
 		synctest.Wait()
 		info, _ = b.Task("import")
 		assert.Equal(t, 2, info.Count)
-		assert.Equal(t, 2, info.SuccessfulCount)
+		assert.Equal(t, 2, info.Succeeded)
 
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
@@ -327,23 +327,23 @@ func TestRecordsFailureAndSuccess(t *testing.T) {
 		synctest.Wait()
 		recs, states := recordsOf(store, "t")
 		if assert.Len(t, recs, 2) {
-			assert.Equal(t, s.Failed, recs[0].Outcome)
+			assert.Equal(t, s.OutcomeFailed, recs[0].Outcome)
 			assert.Equal(t, "boom", recs[0].Error)
 			assert.Equal(t, t0, recs[0].Window.Start)
 			assert.Equal(t, t0.Add(10*time.Second), recs[0].Window.End)
-			assert.Equal(t, t0.Add(10*time.Second), recs[0].ExpectedTriggerTime)
-			assert.Equal(t, t0.Add(10*time.Second), recs[0].Started)
-			assert.Equal(t, t0.Add(12*time.Second), recs[0].Finished)
+			assert.Equal(t, t0.Add(10*time.Second), recs[0].ExpectedAt)
+			assert.Equal(t, t0.Add(10*time.Second), recs[0].StartedAt)
+			assert.Equal(t, t0.Add(12*time.Second), recs[0].FinishedAt)
 			assert.Equal(t, t0, states[0].CoveredUntil)
 			assert.Equal(t, 1, states[0].Count)
-			assert.Equal(t, 1, states[0].ErrorCount)
+			assert.Equal(t, 1, states[0].Failed)
 			assert.Equal(t, "boom", states[0].LastError)
 
-			assert.Equal(t, s.Succeeded, recs[1].Outcome)
+			assert.Equal(t, s.OutcomeSucceeded, recs[1].Outcome)
 			assert.Equal(t, t0.Add(20*time.Second), recs[1].Window.End)
 			assert.Equal(t, t0.Add(20*time.Second), states[1].CoveredUntil)
 			assert.Equal(t, 2, states[1].Count)
-			assert.Equal(t, 1, states[1].SuccessfulCount)
+			assert.Equal(t, 1, states[1].Succeeded)
 		}
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
@@ -367,7 +367,7 @@ func TestRecordsSkip(t *testing.T) {
 		synctest.Wait()
 		recs, states := recordsOf(store, "t")
 		if assert.NotEmpty(t, recs) {
-			assert.Equal(t, s.Skipped, recs[0].Outcome)
+			assert.Equal(t, s.OutcomeSkipped, recs[0].Outcome)
 			assert.Equal(t, t0, recs[0].Window.Start)
 			assert.Equal(t, t0.Add(10*time.Second), recs[0].Window.End)
 			assert.Equal(t, t0.Add(25*time.Second), recs[0].SkippedAt)
@@ -511,4 +511,11 @@ func TestRedeployContinuesBackfill(t *testing.T) {
 		}
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
+}
+
+func TestOutcomeString(t *testing.T) {
+	assert.Equal(t, "succeeded", s.OutcomeSucceeded.String())
+	assert.Equal(t, "failed", s.OutcomeFailed.String())
+	assert.Equal(t, "skipped", s.OutcomeSkipped.String())
+	assert.Equal(t, "Outcome(7)", s.Outcome(7).String())
 }

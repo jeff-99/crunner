@@ -20,6 +20,7 @@ type Dialect struct {
 	encodeTime func(t time.Time) any
 }
 
+// String returns the dialect's name, such as "postgres".
 func (d Dialect) String() string { return d.name }
 
 var (

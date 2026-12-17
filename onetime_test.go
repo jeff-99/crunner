@@ -102,7 +102,7 @@ func TestPastOneTimeBeyondDriftIsSkippedThenCompletes(t *testing.T) {
 		}
 		recs, states := store.snapshot()
 		if assert.Len(t, recs, 1) {
-			assert.Equal(t, s.Skipped, recs[0].Outcome)
+			assert.Equal(t, s.OutcomeSkipped, recs[0].Outcome)
 			assert.Equal(t, w.t0, states[0].CoveredUntil, "the skip does not move the covered-until point")
 		}
 		assert.NoError(t, sch.Stop(context.Background()))
@@ -124,7 +124,7 @@ func TestFailedOneTimeRunIsRecordedAndNotRetried(t *testing.T) {
 		assert.Len(t, done.get(), 1)
 		state, found, _ := store.mem.Load(context.Background(), "once")
 		assert.True(t, found)
-		assert.Equal(t, 1, state.ErrorCount)
+		assert.Equal(t, 1, state.Failed)
 		assert.Equal(t, "boom", state.LastError)
 		assert.Equal(t, w.t0, state.CoveredUntil, "a failed run does not cover its window")
 		assert.NoError(t, sch.Stop(context.Background()))

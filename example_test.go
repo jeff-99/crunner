@@ -20,8 +20,8 @@ func ExampleScheduler_ScheduledTasks() {
 	scheduler := s.New()
 	task := func(ctx context.Context, inv *s.Invocation) error { return nil }
 
-	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Minute), s.WithID("report"))
-	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Hour), s.WithID("cleanup"))
+	_ = scheduler.RegisterTask(task, s.Every(time.Minute), s.WithID("report"))
+	_ = scheduler.RegisterTask(task, s.Every(time.Hour), s.WithID("cleanup"))
 
 	for _, info := range scheduler.ScheduledTasks() {
 		fmt.Println(info.ID, info.Count, info.Running)
@@ -56,7 +56,7 @@ func ExampleWithStateStore() {
 		}
 		fmt.Println("first: window", window(inv))
 		return nil
-	}, s.WithIntervalSchedule(time.Hour), options...)
+	}, s.Every(time.Hour), options...)
 	<-reached
 	_ = first.Stop(context.Background())
 
@@ -70,7 +70,7 @@ func ExampleWithStateStore() {
 			close(resumed)
 		})
 		return nil
-	}, s.WithIntervalSchedule(time.Hour), options...)
+	}, s.Every(time.Hour), options...)
 	<-resumed
 	_ = second.Stop(context.Background())
 
@@ -93,7 +93,7 @@ func ExampleWithTracerProvider() {
 	)
 	_ = scheduler.Start(context.Background())
 	_ = scheduler.RegisterTask(s.SimpleTask(func(ctx context.Context) error { return nil }),
-		s.WithIntervalSchedule(time.Minute), s.WithID("report"))
+		s.Every(time.Minute), s.WithID("report"))
 	_ = scheduler.Stop(context.Background())
 	fmt.Println("telemetry configured")
 
@@ -118,7 +118,7 @@ func ExampleWithLogger() {
 	})
 	scheduler := s.New(s.WithLogger(slog.New(handler)))
 	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error { return nil },
-		s.WithIntervalSchedule(time.Minute), s.WithID("report"))
+		s.Every(time.Minute), s.WithID("report"))
 
 	// Output:
 	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report

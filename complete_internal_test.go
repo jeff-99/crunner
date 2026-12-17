@@ -8,11 +8,11 @@ import (
 )
 
 func TestCompleteLeavesReplacementRegistered(t *testing.T) {
-	sch := New().(*internalScheduler)
+	sch := New()
 	called := false
 	cb := CompletedCallback(func(context.Context, TaskInfo, CompletionReason) { called = true })
 	newUnit := func() *schedulingUnit {
-		su := &schedulingUnit{meta: &unitMeta{}, options: SchedulingOptions{ID: "t"}, onCompleted: &cb}
+		su := &schedulingUnit{meta: &unitMeta{}, options: schedulingOptions{ID: "t"}, onCompleted: cb}
 		su.publish()
 		return su
 	}

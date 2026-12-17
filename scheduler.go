@@ -30,7 +30,8 @@ const (
 	stateStopping
 )
 
-type SchedulerOption func(*internalScheduler)
+// SchedulerOption configures a scheduler; see New.
+type SchedulerOption func(*Scheduler)
 
 // LevelTrace is the log level of the scheduler's most verbose internal messages, below debug.
 // Set it as the handler's minimum level to see them.
@@ -42,7 +43,7 @@ const LevelTrace = slog.Level(-8)
 // slog-to-zerolog handler bridge and pass slog.New(handler). Durations are logged with slog.Duration,
 // not as zerolog's numeric milliseconds.
 func WithLogger(logger *slog.Logger) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if logger == nil {
 			logger = discardLogger()
 		}
@@ -54,11 +55,11 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-func (s *internalScheduler) log(level slog.Level, msg string, attrs ...slog.Attr) {
+func (s *Scheduler) log(level slog.Level, msg string, attrs ...slog.Attr) {
 	s.logger.LogAttrs(context.Background(), level, msg, attrs...)
 }
 
-func (s *internalScheduler) trace(msg string, attrs ...slog.Attr) {
+func (s *Scheduler) trace(msg string, attrs ...slog.Attr) {
 	if s.logger.Enabled(context.Background(), LevelTrace) {
 		s.logger.LogAttrs(context.Background(), LevelTrace, msg, attrs...)
 	}
@@ -67,7 +68,7 @@ func (s *internalScheduler) trace(msg string, attrs ...slog.Attr) {
 // WithTaskTimeout sets the default timeout of every run (default 30 days). A task's own WithTimeout
 // overrides it. A value <= 0 disables the timeout: runs are then only cancelled when the scheduler stops.
 func WithTaskTimeout(d time.Duration) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.taskTimeout = d
 	}
 }
@@ -75,7 +76,7 @@ func WithTaskTimeout(d time.Duration) SchedulerOption {
 // WithScheduleTimeout bounds each Schedule.Next call (default 1 minute). A value <= 0 disables the
 // timeout: the call's context is then only cancelled when the scheduler stops.
 func WithScheduleTimeout(d time.Duration) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.scheduleTimeout = d
 	}
 }
@@ -83,7 +84,7 @@ func WithScheduleTimeout(d time.Duration) SchedulerOption {
 // WithQueueSize sets the buffer size of the scheduler's internal queues (default 100). Values below 1
 // are clamped to 1.
 func WithQueueSize(n int) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.queueSize = n
 	}
 }
@@ -94,7 +95,7 @@ func WithQueueSize(n int) SchedulerOption {
 // its success or error callback has returned. Skip and removed callbacks never hold a slot. A value <= 0
 // (the default) means no limit.
 func WithMaxConcurrentRuns(n int) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.maxConcurrentRuns = n
 	}
 }
@@ -106,7 +107,7 @@ func WithMaxConcurrentRuns(n int) SchedulerOption {
 // the same ID, which resumes it from its last successful window (see WithSuspendCallback). Zero disables
 // suspension and a negative value is treated as zero.
 func WithMaxConsecutiveFailures(n int) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.maxConsecutiveFailures = n
 	}
 }
@@ -114,7 +115,7 @@ func WithMaxConsecutiveFailures(n int) SchedulerOption {
 // WithSuspendCallback sets a callback called once when a task is suspended after too many consecutive
 // failures (see WithMaxConsecutiveFailures), with the invocation that failed last and its error. It runs asynchronously, never blocks scheduling, and Stop waits for it.
 func WithSuspendCallback(f SuspendCallback) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		o.onSuspend = f
 	}
 }
@@ -124,7 +125,7 @@ func WithSuspendCallback(f SuspendCallback) SchedulerOption {
 // every run and skip. Store calls happen on the scheduler's main loop, bounded by the schedule timeout:
 // a store must be fast and respect its context. A nil store keeps the default.
 func WithStateStore(store StateStore) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if store != nil {
 			o.stateStore = store
 		}
@@ -163,6 +164,7 @@ const (
 	CompletedScheduleExhausted
 )
 
+// String returns a short description of the reason, such as "max runs".
 func (r CompletionReason) String() string {
 	switch r {
 	case CompletedMaxRuns:
@@ -175,7 +177,8 @@ func (r CompletionReason) String() string {
 	return fmt.Sprintf("CompletionReason(%d)", int(r))
 }
 
-type SchedulingOptions struct {
+// schedulingOptions is a task's configuration, built by RegisterTask by applying its SchedulingOption values.
+type schedulingOptions struct {
 	MaxDrift  time.Duration
 	NotAfter  *time.Time
 	NotBefore *time.Time
@@ -183,12 +186,13 @@ type SchedulingOptions struct {
 	// MaxRuns completes the task once its persisted run count reaches it; nil means no limit. See WithMaxRuns.
 	MaxRuns *int
 
-	ID          string
-	OnSuccess   *SuccessCallback
-	OnError     *ErrorCallback
-	OnSkip      *SkipCallback
-	OnRemoved   *RemovedCallback
-	OnCompleted *CompletedCallback
+	ID string
+	// Callbacks are nil when not set.
+	OnSuccess   SuccessCallback
+	OnError     ErrorCallback
+	OnSkip      SkipCallback
+	OnRemoved   RemovedCallback
+	OnCompleted CompletedCallback
 
 	// Timeout overrides the scheduler's task timeout for this task; nil inherits it.
 	Timeout *time.Duration
@@ -203,10 +207,12 @@ type SchedulingOptions struct {
 	Retry *RetryPolicy
 }
 
-type SchedulingOption func(*SchedulingOptions)
+// SchedulingOption configures a task at registration; see RegisterTask. An option that is given an invalid
+// value makes RegisterTask fail with ErrInvalidOption.
+type SchedulingOption func(*schedulingOptions) error
 
-func WithDefaultOptions() SchedulingOptions {
-	return SchedulingOptions{
+func defaultSchedulingOptions() schedulingOptions {
+	return schedulingOptions{
 		MaxDrift: 30 * time.Second,
 		Backfill: false,
 	}
@@ -227,8 +233,12 @@ func WithDefaultOptions() SchedulingOptions {
 // leave it out to skip silently. Avoid values close to 0, because ordinary timer jitter would then skip
 // runs that were not overrunning.
 func WithMaxDrift(d time.Duration) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
+		if d < 0 {
+			return fmt.Errorf("maxDrift must be >= 0, got %s", d)
+		}
 		o.MaxDrift = d
+		return nil
 	}
 }
 
@@ -239,8 +249,9 @@ func WithMaxDrift(d time.Duration) SchedulingOption {
 // WithCompletedCallback), and registering the same ID again completes it again without running it, for
 // as long as the saved state and options still reach a limit.
 func WithNotAfter(t time.Time) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.NotAfter = &t
+		return nil
 	}
 }
 
@@ -251,14 +262,21 @@ func WithNotAfter(t time.Time) SchedulingOption {
 // task's saved state and run log, and calls the completed callback (see WithCompletedCallback), not the
 // removed callback.
 func WithMaxRuns(n int) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
+		if n <= 0 {
+			return fmt.Errorf("maxRuns must be > 0, got %d", n)
+		}
 		o.MaxRuns = &n
+		return nil
 	}
 }
 
+// WithNotBefore sets the start of the task's first window for backfill (see WithBackfill). Without backfill
+// it only bounds WithNotAfter, which must be after it.
 func WithNotBefore(t time.Time) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.NotBefore = &t
+		return nil
 	}
 }
 
@@ -266,34 +284,52 @@ func WithNotBefore(t time.Time) SchedulingOption {
 // a window ends in the future. A backfill run that fails is retried for the same window 500 ms later, until
 // it succeeds, so a window that always fails keeps the backfill retrying on that window.
 func WithBackfill() SchedulingOption {
-	return func(so *SchedulingOptions) {
+	return func(so *schedulingOptions) error {
 		so.Backfill = true
+		return nil
 	}
 }
 
+// WithID sets the task's ID. Registering another task with the same ID replaces it, and saved state is
+// keyed by it, so use a stable ID for a task that must resume after a restart. Without this option, or
+// with an empty ID, RegisterTask generates a random ID; find it with ScheduledTasks.
 func WithID(id string) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.ID = id
+		return nil
 	}
 }
 
+// WithSuccessCallback sets a callback called after each invocation whose final attempt returned nil, on
+// the task's goroutine, before the task is scheduled again. A nil f is rejected with ErrInvalidOption.
 func WithSuccessCallback(f SuccessCallback) SchedulingOption {
-	return func(o *SchedulingOptions) {
-		o.OnSuccess = &f
+	return func(o *schedulingOptions) error {
+		if f == nil {
+			return errors.New("success callback must not be nil")
+		}
+		o.OnSuccess = f
+		return nil
 	}
 }
 
+// WithErrorCallback sets a callback called after each invocation whose final attempt failed or panicked,
+// with its error (see ErrorCallback). A nil f is rejected with ErrInvalidOption.
 func WithErrorCallback(f ErrorCallback) SchedulingOption {
-	return func(o *SchedulingOptions) {
-		o.OnError = &f
+	return func(o *schedulingOptions) error {
+		if f == nil {
+			return errors.New("error callback must not be nil")
+		}
+		o.OnError = f
+		return nil
 	}
 }
 
 // WithTimeout sets this task's run timeout, overriding the scheduler's WithTaskTimeout.
 // A value <= 0 disables the timeout for this task.
 func WithTimeout(d time.Duration) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.Timeout = &d
+		return nil
 	}
 }
 
@@ -301,8 +337,9 @@ func WithTimeout(d time.Duration) SchedulingOption {
 // registration and are visible to the task and its callbacks (Invocation.Tag), in TaskInfo, and to the
 // state store (TaskState.Tags and InvocationRecord.Tags). A task that replaces another brings its own tags.
 func WithTags(tags map[string]string) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.Tags = maps.Clone(tags)
+		return nil
 	}
 }
 
@@ -313,8 +350,9 @@ func WithTags(tags map[string]string) SchedulingOption {
 // below that of a task that is always due can therefore still be starved, and so can a backfilling task,
 // which is never skipped and so gets no boost. Priority has no effect while slots are free.
 func WithPriority(p int) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
 		o.Priority = p
+		return nil
 	}
 }
 
@@ -323,8 +361,12 @@ func WithPriority(p int) SchedulingOption {
 // asynchronously, never blocks scheduling, and Stop waits for it. It is never called for backfilling
 // tasks, which are not skipped.
 func WithSkipCallback(f SkipCallback) SchedulingOption {
-	return func(o *SchedulingOptions) {
-		o.OnSkip = &f
+	return func(o *schedulingOptions) error {
+		if f == nil {
+			return errors.New("skip callback must not be nil")
+		}
+		o.OnSkip = f
+		return nil
 	}
 }
 
@@ -332,8 +374,12 @@ func WithSkipCallback(f SkipCallback) SchedulingOption {
 // registration with the same ID, that is, when it will never run again. It is not called for drift
 // skips; see WithSkipCallback.
 func WithRemovedCallback(f RemovedCallback) SchedulingOption {
-	return func(o *SchedulingOptions) {
-		o.OnRemoved = &f
+	return func(o *schedulingOptions) error {
+		if f == nil {
+			return errors.New("removed callback must not be nil")
+		}
+		o.OnRemoved = f
+		return nil
 	}
 }
 
@@ -346,31 +392,13 @@ func WithRemovedCallback(f RemovedCallback) SchedulingOption {
 // A completed ID that is registered again, for example after a restart, completes again from its saved
 // state, so the callback fires again: it must be idempotent.
 func WithCompletedCallback(f CompletedCallback) SchedulingOption {
-	return func(o *SchedulingOptions) {
-		o.OnCompleted = &f
+	return func(o *schedulingOptions) error {
+		if f == nil {
+			return errors.New("completed callback must not be nil")
+		}
+		o.OnCompleted = f
+		return nil
 	}
-}
-
-type Scheduler interface {
-	RegisterTask(task Task, schedule Schedule, options ...SchedulingOption) error
-	// RemoveTask unregisters a task, calls its removed callback and deletes its saved state from the state
-	// store, using ctx for the deletion. An unknown ID returns an error wrapping ErrTaskNotFound. When the
-	// deletion fails, the task is still removed and the returned error wraps the store's error.
-	//
-	// Removing a task discards its progress: to stop a process and resume later, call Stop instead. A run
-	// of the task that finishes at the very moment of removal can still write its state back, which a later
-	// registration of the same ID would then resume from.
-	RemoveTask(ctx context.Context, id string) error
-	// ScheduledTasks returns a snapshot of every registered task, ordered by ID.
-	ScheduledTasks() []TaskInfo
-	// Task returns a snapshot of the task with the given ID, and false when it is not registered.
-	Task(id string) (TaskInfo, bool)
-	Start(ctx context.Context) error
-	// Stop cancels the scheduler and waits for running tasks until they return or ctx is done. When ctx
-	// ends first, Stop returns an error wrapping ctx.Err(); the tasks that are still running are abandoned
-	// and the scheduler only becomes idle (and startable again) once they have returned. Pass
-	// context.Background() to wait without a bound.
-	Stop(ctx context.Context) error
 }
 
 // unitMeta is the main loop's record of a unit's current window and history. Tasks and callbacks see it
@@ -382,13 +410,13 @@ type unitMeta struct {
 	TriggerWindowStart time.Time
 	TriggerWindowEnd   time.Time
 
-	LastSuccessfulRunTime *time.Time
-	LastErroredRunTime    *time.Time
-	LastRunTime           *time.Time
+	LastSuccess *time.Time
+	LastFailure *time.Time
+	LastRun     *time.Time
 
-	Count           int
-	SuccessfulCount int
-	ErrorCount      int
+	Count     int
+	Succeeded int
+	Failed    int
 
 	LastError error
 }
@@ -400,14 +428,16 @@ type runState struct {
 }
 
 // currentCtx returns the scheduler context of the current or last Start, or nil if the scheduler never started.
-func (s *internalScheduler) currentCtx() context.Context {
+func (s *Scheduler) currentCtx() context.Context {
 	if r := s.run.Load(); r != nil {
 		return r.ctx
 	}
 	return nil
 }
 
-type internalScheduler struct {
+// Scheduler runs registered tasks on their schedules, giving each run the trigger window it covers. Create
+// one with New; it is safe for concurrent use.
+type Scheduler struct {
 	wg     *sync.WaitGroup
 	logger *slog.Logger
 
@@ -466,14 +496,8 @@ type TaskInfo struct {
 	// and of the executing run while Running is true.
 	Window Window
 
-	LastRunTime           time.Time
-	LastSuccessfulRunTime time.Time
-	LastErroredRunTime    time.Time
-
-	Count           int
-	SuccessfulCount int
-	ErrorCount      int
-	LastError       error
+	// Stats is the task's run history: counts, last run times and the last error.
+	Stats
 
 	// Running reports whether a run is currently executing.
 	Running bool
@@ -494,27 +518,29 @@ type TaskInfo struct {
 func (su *schedulingUnit) publish() {
 	m := su.meta
 	info := TaskInfo{
-		ID:              su.ID(),
-		NextRunTime:     su.nextRun,
-		Window:          Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd},
-		Tags:            su.options.Tags,
-		Count:           m.Count,
-		SuccessfulCount: m.SuccessfulCount,
-		ErrorCount:      m.ErrorCount,
-		LastError:       m.LastError,
-		Running:         su.running,
-		Queued:          su.queued,
-		Priority:        su.options.Priority,
-		Suspended:       su.suspended,
+		ID:          su.ID(),
+		NextRunTime: su.nextRun,
+		Window:      Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd},
+		Tags:        su.options.Tags,
+		Stats: Stats{
+			Count:     m.Count,
+			Succeeded: m.Succeeded,
+			Failed:    m.Failed,
+			LastError: m.LastError,
+		},
+		Running:   su.running,
+		Queued:    su.queued,
+		Priority:  su.options.Priority,
+		Suspended: su.suspended,
 	}
-	if m.LastRunTime != nil {
-		info.LastRunTime = *m.LastRunTime
+	if m.LastRun != nil {
+		info.LastRun = *m.LastRun
 	}
-	if m.LastSuccessfulRunTime != nil {
-		info.LastSuccessfulRunTime = *m.LastSuccessfulRunTime
+	if m.LastSuccess != nil {
+		info.LastSuccess = *m.LastSuccess
 	}
-	if m.LastErroredRunTime != nil {
-		info.LastErroredRunTime = *m.LastErroredRunTime
+	if m.LastFailure != nil {
+		info.LastFailure = *m.LastFailure
 	}
 	su.info.Store(&info)
 }
@@ -538,7 +564,7 @@ type schedulingUnit struct {
 	schedule Schedule
 
 	meta    *unitMeta
-	options SchedulingOptions
+	options schedulingOptions
 
 	// coveredUntil is the end of the last executed window; every new window starts here.
 	// It is zero until the unit is first scheduled while the scheduler runs, which sets the window origin.
@@ -585,15 +611,16 @@ type schedulingUnit struct {
 	seq              uint64
 	consecutiveSkips int
 
-	onError     *ErrorCallback
-	onSuccess   *SuccessCallback
-	onSkip      *SkipCallback
-	onRemoved   *RemovedCallback
-	onCompleted *CompletedCallback
+	onError     ErrorCallback
+	onSuccess   SuccessCallback
+	onSkip      SkipCallback
+	onRemoved   RemovedCallback
+	onCompleted CompletedCallback
 }
 
-func New(opts ...SchedulerOption) Scheduler {
-	scheduler := &internalScheduler{
+// New returns an idle scheduler configured by opts. Call Start to begin running registered tasks.
+func New(opts ...SchedulerOption) *Scheduler {
+	scheduler := &Scheduler{
 		wg:              &sync.WaitGroup{},
 		tasks:           sync.Map{},
 		logger:          discardLogger(),
@@ -630,12 +657,17 @@ func (su *schedulingUnit) ID() string {
 // RegisterTask stores a task under its ID, replacing any task already registered with that ID.
 // It returns an error, wrapping ErrInvalidTask, ErrInvalidSchedule and/or ErrInvalidOption, and registers
 // nothing (an existing task with the same ID is left untouched) when: the task or schedule is nil, an
-// interval is not positive, MaxDrift is negative, NotAfter is not after NotBefore, backfill is enabled
-// without NotBefore, MaxRuns is not positive, or a callback is nil.
-func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options ...SchedulingOption) error {
-	opts := WithDefaultOptions()
+// interval is not positive, a one-time schedule has the zero time, a CronSchedule was not built with Cron,
+// an option was given an invalid value (a negative MaxDrift, a MaxRuns that is not positive, a nil
+// callback, an invalid RetryPolicy), NotAfter is not after NotBefore, backfill is enabled without
+// NotBefore, or a retry's InitialDelay is not less than MaxDrift. All problems are reported together.
+func (s *Scheduler) RegisterTask(task Task, schedule Schedule, options ...SchedulingOption) error {
+	opts := defaultSchedulingOptions()
+	var optionErrs []error
 	for _, opt := range options {
-		opt(&opts)
+		if err := opt(&opts); err != nil {
+			optionErrs = append(optionErrs, fmt.Errorf("%w: %w", ErrInvalidOption, err))
+		}
 	}
 
 	// The ID is fixed here, once: an empty ID means "generate one".
@@ -644,7 +676,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 	}
 
 	// Validate before anything has side effects, so a rejected registration leaves an existing task untouched.
-	if err := validateRegistration(task, schedule, opts); err != nil {
+	if err := errors.Join(append(optionErrs, validateRegistration(task, schedule, opts))...); err != nil {
 		return err
 	}
 
@@ -675,7 +707,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 				callbackCtx = c
 			}
 			s.trace("Calling removed callback for overwritten task", slog.String("task", id))
-			f := *existingUnit.onRemoved
+			f := existingUnit.onRemoved
 			go f(callbackCtx) // Run in a goroutine to avoid blocking registration
 		}
 	}
@@ -696,7 +728,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 	return nil
 }
 
-func (s *internalScheduler) scheduleTask(su *schedulingUnit) {
+func (s *Scheduler) scheduleTask(su *schedulingUnit) {
 	s.scheduleWindow(su, nil)
 }
 
@@ -704,7 +736,7 @@ func (s *internalScheduler) scheduleTask(su *schedulingUnit) {
 // coveredUntil. Normally the window ends at the schedule's next point after that start. When
 // skippedEnd is set, the previous run was skipped for drift: the new window then also covers
 // it and ends at the first point of the schedule after now.
-func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
+func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	if s.state.Load() != stateRunning {
 		s.trace("Scheduler not running, skipping task scheduling", slog.String("task", su.ID()))
 		return
@@ -828,7 +860,7 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 }
 
 // armTimer replaces the unit's timer with one that queues the unit after fireAfter.
-func (s *internalScheduler) armTimer(su *schedulingUnit, schedCtx context.Context, fireAfter time.Duration) {
+func (s *Scheduler) armTimer(su *schedulingUnit, schedCtx context.Context, fireAfter time.Duration) {
 	if su.timer != nil {
 		su.timer.Stop()
 	}
@@ -854,7 +886,7 @@ func (s *internalScheduler) armTimer(su *schedulingUnit, schedCtx context.Contex
 // startInvocation begins a new invocation for the window just computed: a new ID, attempt 1 and, for a
 // task with a retry policy, the time its retries must be due before. A schedule error while computing it
 // means no retries for this invocation.
-func (s *internalScheduler) startInvocation(ctx context.Context, su *schedulingUnit) {
+func (s *Scheduler) startInvocation(ctx context.Context, su *schedulingUnit) {
 	su.invocationID = rand.Text()
 	su.attempt = 1
 	su.retryable = false
@@ -884,7 +916,7 @@ func (s *internalScheduler) startInvocation(ctx context.Context, su *schedulingU
 
 // processTask handles a fired timer: a run that is already too late is skipped, any other run joins the
 // ready queue and starts as soon as a slot is free.
-func (s *internalScheduler) processTask(su *schedulingUnit) {
+func (s *Scheduler) processTask(su *schedulingUnit) {
 	s.trace("Processing task", slog.String("task", su.ID()), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
 	if su.queued {
 		return
@@ -906,13 +938,13 @@ func (s *internalScheduler) processTask(su *schedulingUnit) {
 
 // tooLate reports whether the unit's due run has drifted beyond its maximum drift. Backfilling runs are
 // never too late.
-func (s *internalScheduler) tooLate(su *schedulingUnit, now time.Time) bool {
+func (s *Scheduler) tooLate(su *schedulingUnit, now time.Time) bool {
 	return !su.backfilling && now.Sub(su.meta.ExpectedTriggerTime) > su.options.MaxDrift
 }
 
 // dropLate handles a due run that is too late: an invocation's first attempt is skipped, a retry is
 // abandoned.
-func (s *internalScheduler) dropLate(su *schedulingUnit, now time.Time) {
+func (s *Scheduler) dropLate(su *schedulingUnit, now time.Time) {
 	if su.attempt > 1 {
 		s.abandonRetry(su)
 		return
@@ -923,7 +955,7 @@ func (s *internalScheduler) dropLate(su *schedulingUnit, now time.Time) {
 // abandonRetry finalises an invocation whose retry waited in the queue too long: it is not executed, the
 // failure of its last executed attempt is the invocation's final outcome and its window is merged forward.
 // Nothing is recorded: the failed attempt already was.
-func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
+func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 	inv, err := su.lastAttemptInv, su.lastAttemptErr
 	s.log(slog.LevelWarn, "Retry dropped: it could not start within MaxDrift", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("attempt", su.attempt))
 
@@ -934,7 +966,7 @@ func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
 
 	s.tel.recordAbandoned(s.currentCtx(), inv, err)
 	if su.onError != nil {
-		f := *su.onError
+		f := su.onError
 		ctx, cancel := context.WithCancel(s.currentCtx())
 		s.wg.Add(1)
 		go func() {
@@ -948,7 +980,7 @@ func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
 
 // skipRun skips the unit's due run for drift: it is not executed, the skip callback is invoked
 // asynchronously and the run's window is merged into the next one.
-func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
+func (s *Scheduler) skipRun(su *schedulingUnit, now time.Time) {
 	drift := now.Sub(su.meta.ExpectedTriggerTime)
 	s.log(slog.LevelWarn, "Task run skipped due to excessive drift; its window is merged into the next run", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", su.meta.ExpectedTriggerTime), slog.Time("actualTime", now), slog.Duration("drift", drift), slog.Duration("maxDrift", su.options.MaxDrift), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
 
@@ -959,7 +991,7 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 	inv.seal()
 	s.tel.recordSkip(s.currentCtx(), inv)
 	if su.onSkip != nil {
-		f := *su.onSkip
+		f := su.onSkip
 		ctx, cancel := context.WithCancel(s.currentCtx())
 		s.wg.Add(1)
 		go func() {
@@ -968,7 +1000,7 @@ func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 			f(ctx, inv)
 		}()
 	}
-	s.record(su, InvocationRecord{Outcome: Skipped, SkippedAt: now})
+	s.record(su, InvocationRecord{Outcome: OutcomeSkipped, SkippedAt: now})
 	skippedEnd := su.meta.TriggerWindowEnd
 	s.scheduleWindow(su, &skippedEnd)
 }
@@ -992,7 +1024,7 @@ func ranksBefore(a, b *schedulingUnit) bool {
 }
 
 // dispatch starts queued runs, best ranked first, while slots are free.
-func (s *internalScheduler) dispatch() {
+func (s *Scheduler) dispatch() {
 	for len(s.queue) > 0 && (s.maxConcurrentRuns == 0 || s.running < s.maxConcurrentRuns) {
 		now := time.Now()
 		best := 0
@@ -1019,7 +1051,7 @@ func (s *internalScheduler) dispatch() {
 }
 
 // release stops the timer of a unit the main loop owns and forgets it.
-func (s *internalScheduler) release(u *schedulingUnit) {
+func (s *Scheduler) release(u *schedulingUnit) {
 	if u.timer != nil {
 		u.timer.Stop()
 	}
@@ -1029,7 +1061,7 @@ func (s *internalScheduler) release(u *schedulingUnit) {
 }
 
 // startRun executes the unit's due run in its own goroutine and occupies a slot until its result is handled.
-func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
+func (s *Scheduler) startRun(su *schedulingUnit, now time.Time) {
 	schedCtx := s.currentCtx()
 	ctx, cancel := context.WithCancel(schedCtx)
 
@@ -1086,13 +1118,13 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 			}
 			s.log(slog.LevelError, "Task execution failed", attrs...)
 			if taskUnit.onError != nil {
-				f := *taskUnit.onError
+				f := taskUnit.onError
 				f(ctx, inv, err)
 			}
 		} else {
 			s.log(slog.LevelDebug, "Task finished successfully", slog.String("task", taskUnit.ID()), slog.String("finished_time", finished.Format(time.RFC3339)), slog.String("start_time", now.Format(time.RFC3339)), slog.String("duration", finished.Sub(now).String()))
 			if taskUnit.onSuccess != nil {
-				f := *taskUnit.onSuccess
+				f := taskUnit.onSuccess
 				f(ctx, inv)
 			}
 		}
@@ -1107,7 +1139,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 }
 
 // maxRunsReached reports whether the unit's run count has reached its maximum number of runs.
-func (s *internalScheduler) maxRunsReached(su *schedulingUnit) bool {
+func (s *Scheduler) maxRunsReached(su *schedulingUnit) bool {
 	return su.options.MaxRuns != nil && su.meta.Count >= *su.options.MaxRuns
 }
 
@@ -1115,7 +1147,7 @@ func (s *internalScheduler) maxRunsReached(su *schedulingUnit) bool {
 // calls the completed callback. It never touches the state store, so saved state and the run log stay. The
 // unit is only dropped, and the callback only called, if it is still the registered one: a task that was
 // replaced or removed in the meantime is left alone. It must be called on the main loop.
-func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason) {
+func (s *Scheduler) complete(su *schedulingUnit, reason CompletionReason) {
 	su.nextRun = time.Time{}
 	su.publish()
 	s.release(su)
@@ -1128,7 +1160,7 @@ func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason
 	if su.onCompleted == nil {
 		return
 	}
-	f := *su.onCompleted
+	f := su.onCompleted
 	info := snapshot(su)
 	ctx, cancel := context.WithCancel(s.currentCtx())
 	s.wg.Add(1)
@@ -1140,7 +1172,7 @@ func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason
 }
 
 // suspend stops scheduling a unit that failed too often and reports it to the suspend callback.
-func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
+func (s *Scheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
 	s.log(slog.LevelError, "Task suspended after too many consecutive failures; register it again to resume", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("failures", su.consecutiveFailures))
 	su.suspended = true
 	su.nextRun = time.Time{}
@@ -1162,7 +1194,7 @@ func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err err
 
 // restore loads the unit's saved state the first time it is scheduled. It reports false when the load
 // failed: the unit is then left unscheduled, like after a schedule error, and loads again at the next Start.
-func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) bool {
+func (s *Scheduler) restore(ctx context.Context, su *schedulingUnit) bool {
 	state, found, err := s.stateStore.Load(ctx, su.ID())
 	if err != nil {
 		s.log(slog.LevelError, "Failed to load task state; task is not scheduled until the next Start", slog.Any("error", err), slog.String("task", su.ID()))
@@ -1179,11 +1211,11 @@ func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) boo
 	su.hasRun = true
 	m := su.meta
 	m.Count = state.Count
-	m.SuccessfulCount = state.SuccessfulCount
-	m.ErrorCount = state.ErrorCount
-	m.LastRunTime = optionalTime(state.LastRunTime)
-	m.LastSuccessfulRunTime = optionalTime(state.LastSuccessfulRunTime)
-	m.LastErroredRunTime = optionalTime(state.LastErroredRunTime)
+	m.Succeeded = state.Succeeded
+	m.Failed = state.Failed
+	m.LastRun = optionalTime(state.LastRun)
+	m.LastSuccess = optionalTime(state.LastSuccess)
+	m.LastFailure = optionalTime(state.LastFailure)
 	if state.LastError != "" {
 		m.LastError = errors.New(state.LastError)
 	}
@@ -1207,28 +1239,28 @@ func timeOrZero(t *time.Time) time.Time {
 
 // record passes the unit's state and the record of a run or skip to the store. A failure is logged and
 // the unit carries on from memory.
-func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
+func (s *Scheduler) record(su *schedulingUnit, run InvocationRecord) {
 	m := su.meta
 	state := TaskState{
-		TaskID:                su.ID(),
-		Tags:                  maps.Clone(su.options.Tags),
-		CoveredUntil:          su.coveredUntil,
-		Count:                 m.Count,
-		SuccessfulCount:       m.SuccessfulCount,
-		ErrorCount:            m.ErrorCount,
-		LastRunTime:           timeOrZero(m.LastRunTime),
-		LastSuccessfulRunTime: timeOrZero(m.LastSuccessfulRunTime),
-		LastErroredRunTime:    timeOrZero(m.LastErroredRunTime),
+		TaskID:       su.ID(),
+		Tags:         maps.Clone(su.options.Tags),
+		CoveredUntil: su.coveredUntil,
+		Count:        m.Count,
+		Succeeded:    m.Succeeded,
+		Failed:       m.Failed,
+		LastRun:      timeOrZero(m.LastRun),
+		LastSuccess:  timeOrZero(m.LastSuccess),
+		LastFailure:  timeOrZero(m.LastFailure),
 	}
 	if m.LastError != nil {
 		state.LastError = m.LastError.Error()
 	}
 	run.TaskID = su.ID()
-	run.InvocationID = su.invocationID
+	run.ID = su.invocationID
 	run.Attempt = su.attempt
 	run.Tags = maps.Clone(su.options.Tags)
 	run.Window = Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd}
-	run.ExpectedTriggerTime = m.ExpectedTriggerTime
+	run.ExpectedAt = m.ExpectedTriggerTime
 
 	ctx, cancel := withOptionalTimeout(s.currentCtx(), s.scheduleTimeout)
 	defer cancel()
@@ -1238,7 +1270,7 @@ func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 }
 
 // handleRunResult records a finished run on the main loop and reschedules the task if it is still registered.
-func (s *internalScheduler) handleRunResult(r runResult) {
+func (s *Scheduler) handleRunResult(r runResult) {
 	su := r.unit
 
 	if r.retry {
@@ -1256,9 +1288,9 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 		s.trace("Mainloop: Run result for overwritten or removed task, not rescheduling", slog.String("task", su.ID()))
 		return
 	}
-	run := InvocationRecord{Outcome: Succeeded, Annotations: r.annotations, Started: r.start, Finished: r.finished}
+	run := InvocationRecord{Outcome: OutcomeSucceeded, Annotations: r.annotations, StartedAt: r.start, FinishedAt: r.finished}
 	if r.err != nil {
-		run.Outcome = Failed
+		run.Outcome = OutcomeFailed
 		run.Error = r.err.Error()
 	}
 	s.record(su, run)
@@ -1275,7 +1307,7 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 
 // handleRetry records a failed attempt that is retried, without touching the task's state, and arms the
 // timer of the retry for the same window.
-func (s *internalScheduler) handleRetry(r runResult) {
+func (s *Scheduler) handleRetry(r runResult) {
 	su := r.unit
 	su.running = false
 	su.nextRun = time.Time{}
@@ -1286,7 +1318,7 @@ func (s *internalScheduler) handleRetry(r runResult) {
 		s.trace("Mainloop: Retry for overwritten or removed task, not scheduling", slog.String("task", su.ID()))
 		return
 	}
-	s.record(su, InvocationRecord{Outcome: Failed, Error: r.err.Error(), Annotations: r.annotations, Started: r.start, Finished: r.finished})
+	s.record(su, InvocationRecord{Outcome: OutcomeFailed, Error: r.err.Error(), Annotations: r.annotations, StartedAt: r.start, FinishedAt: r.finished})
 
 	su.lastAttemptInv = r.inv
 	su.lastAttemptErr = r.err
@@ -1297,14 +1329,14 @@ func (s *internalScheduler) handleRetry(r runResult) {
 }
 
 // applyOutcome updates the unit's counts and history with the final outcome of an invocation.
-func (s *internalScheduler) applyOutcome(su *schedulingUnit, start time.Time, err error) {
+func (s *Scheduler) applyOutcome(su *schedulingUnit, start time.Time, err error) {
 	now := start
-	su.meta.LastRunTime = &now
+	su.meta.LastRun = &now
 	su.meta.Count++
 	if err != nil {
 		su.consecutiveFailures++
-		su.meta.LastErroredRunTime = &now
-		su.meta.ErrorCount++
+		su.meta.LastFailure = &now
+		su.meta.Failed++
 		su.meta.LastError = err
 		return
 	}
@@ -1312,13 +1344,13 @@ func (s *internalScheduler) applyOutcome(su *schedulingUnit, start time.Time, er
 	// Only a successful run covers its window.
 	su.coveredUntil = su.meta.TriggerWindowEnd
 	su.hasRun = true
-	su.meta.LastSuccessfulRunTime = &now
-	su.meta.SuccessfulCount++
+	su.meta.LastSuccess = &now
+	su.meta.Succeeded++
 	su.meta.LastError = nil
 }
 
 // advanceAfterFailure suspends the unit, re-runs its backfill window or merges the failed window forward.
-func (s *internalScheduler) advanceAfterFailure(su *schedulingUnit, inv *Invocation, err error, failedEnd time.Time) {
+func (s *Scheduler) advanceAfterFailure(su *schedulingUnit, inv *Invocation, err error, failedEnd time.Time) {
 	if s.maxConsecutiveFailures > 0 && su.consecutiveFailures >= s.maxConsecutiveFailures {
 		s.suspend(su, inv, err)
 		return
@@ -1333,7 +1365,7 @@ func (s *internalScheduler) advanceAfterFailure(su *schedulingUnit, inv *Invocat
 	s.scheduleWindow(su, &failedEnd)
 }
 
-func (s *internalScheduler) isRegistered(su *schedulingUnit) bool {
+func (s *Scheduler) isRegistered(su *schedulingUnit) bool {
 	currentVal, ok := s.tasks.Load(su.ID())
 	if !ok {
 		return false
@@ -1342,7 +1374,7 @@ func (s *internalScheduler) isRegistered(su *schedulingUnit) bool {
 	return isUnit && currentUnit == su
 }
 
-func (s *internalScheduler) mainLoop() {
+func (s *Scheduler) mainLoop() {
 	s.trace("Scheduler main loop started")
 	defer s.trace("Scheduler main loop stopped") // Log when loop exits
 
@@ -1444,7 +1476,10 @@ func (s *internalScheduler) mainLoop() {
 	}
 }
 
-func (s *internalScheduler) Start(ctx context.Context) error {
+// Start schedules every registered task and runs them until ctx is done or Stop is called. It returns an
+// error unless the scheduler is idle: when it is already running, or still stopping after a Stop whose
+// tasks have not returned yet.
+func (s *Scheduler) Start(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
@@ -1485,7 +1520,11 @@ func (s *internalScheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s *internalScheduler) Stop(ctx context.Context) error {
+// Stop cancels the scheduler and waits for running tasks until they return or ctx is done. When ctx
+// ends first, Stop returns an error wrapping ctx.Err(); the tasks that are still running are abandoned
+// and the scheduler only becomes idle (and startable again) once they have returned. Pass
+// context.Background() to wait without a bound.
+func (s *Scheduler) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1509,7 +1548,7 @@ func (s *internalScheduler) Stop(ctx context.Context) error {
 
 // beginStop moves a running scheduler to stopping and starts draining it. It returns the channel that
 // closes once the scheduler is idle, or nil when there is nothing to wait for.
-func (s *internalScheduler) beginStop() (<-chan struct{}, error) {
+func (s *Scheduler) beginStop() (<-chan struct{}, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
@@ -1556,7 +1595,8 @@ func snapshot(su *schedulingUnit) TaskInfo {
 	return info
 }
 
-func (s *internalScheduler) ScheduledTasks() []TaskInfo {
+// ScheduledTasks returns a snapshot of every registered task, ordered by ID.
+func (s *Scheduler) ScheduledTasks() []TaskInfo {
 	infos := make([]TaskInfo, 0)
 	s.tasks.Range(func(key, value interface{}) bool {
 		infos = append(infos, snapshot(value.(*schedulingUnit)))
@@ -1566,7 +1606,8 @@ func (s *internalScheduler) ScheduledTasks() []TaskInfo {
 	return infos
 }
 
-func (s *internalScheduler) Task(id string) (TaskInfo, bool) {
+// Task returns a snapshot of the task with the given ID, and false when it is not registered.
+func (s *Scheduler) Task(id string) (TaskInfo, bool) {
 	value, ok := s.tasks.Load(id)
 	if !ok {
 		return TaskInfo{}, false
@@ -1574,7 +1615,14 @@ func (s *internalScheduler) Task(id string) (TaskInfo, bool) {
 	return snapshot(value.(*schedulingUnit)), true
 }
 
-func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
+// RemoveTask unregisters a task, calls its removed callback and deletes its saved state from the state
+// store, using ctx for the deletion. An unknown ID returns an error wrapping ErrTaskNotFound. When the
+// deletion fails, the task is still removed and the returned error wraps the store's error.
+//
+// Removing a task discards its progress: to stop a process and resume later, call Stop instead. A run
+// of the task that finishes at the very moment of removal can still write its state back, which a later
+// registration of the same ID would then resume from.
+func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	taskValue, loaded := s.tasks.LoadAndDelete(id)
 	if !loaded {
 		return fmt.Errorf("task with id %s: %w", id, ErrTaskNotFound)
@@ -1591,7 +1639,7 @@ func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
 	}
 	if su.onRemoved != nil {
 		s.trace("Calling removed callback for removed task", slog.String("task", id))
-		f := *su.onRemoved
+		f := su.onRemoved
 		go f(callbackCtx)
 	}
 

@@ -21,7 +21,7 @@ const instrumentationName = "github.com/jeff-99/crunner"
 // WithTracerProvider sets the OpenTelemetry tracer provider used for run spans (default: the global one).
 // crunner only uses the OpenTelemetry API: it never creates, configures, flushes or shuts down a provider.
 func WithTracerProvider(tp trace.TracerProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if tp != nil {
 			o.tracerProvider = tp
 		}
@@ -30,7 +30,7 @@ func WithTracerProvider(tp trace.TracerProvider) SchedulerOption {
 
 // WithMeterProvider sets the OpenTelemetry meter provider used for metrics (default: the global one).
 func WithMeterProvider(mp metric.MeterProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if mp != nil {
 			o.meterProvider = mp
 		}
@@ -40,7 +40,7 @@ func WithMeterProvider(mp metric.MeterProvider) SchedulerOption {
 // WithLoggerProvider sets the OpenTelemetry logger provider used for log records of significant scheduler
 // events (default: the global one). The slog logger set with WithLogger is unaffected.
 func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if lp != nil {
 			o.loggerProvider = lp
 		}
@@ -106,7 +106,7 @@ func newTelemetry(tp trace.TracerProvider, mp metric.MeterProvider, lp log.Logge
 // observe registers the gauge callback, which reads the scheduler's task snapshots at collection time.
 // It is registered on Start and unregistered on Stop, so a stopped scheduler is not kept alive by a
 // long-lived meter provider.
-func (t *telemetry) observe(s *internalScheduler) {
+func (t *telemetry) observe(s *Scheduler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.registration != nil {

@@ -232,7 +232,7 @@ func TestFailedRunsCountTowardMaxRuns(t *testing.T) {
 		assert.Len(t, w.runs(), 2)
 		assert.Empty(t, sch.ScheduledTasks())
 		if got := done.get(); assert.Len(t, got, 1) {
-			assert.Equal(t, 1, got[0].info.ErrorCount)
+			assert.Equal(t, 1, got[0].info.Failed)
 			assert.Equal(t, 2, got[0].info.Count)
 		}
 		assert.NoError(t, sch.Stop(context.Background()))

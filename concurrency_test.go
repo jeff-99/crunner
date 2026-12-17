@@ -58,7 +58,7 @@ func (r *recorder) work(name string, d time.Duration) s.Task {
 
 // gate occupies the only slot from its first run (due at 5s) until the given offset from t0, so that runs
 // that become due in between wait in the queue together. Its later runs return at once and are not recorded.
-func gate(t *testing.T, sch s.Scheduler, r *recorder, until time.Duration) {
+func gate(t *testing.T, sch *s.Scheduler, r *recorder, until time.Duration) {
 	t.Helper()
 	var first atomic.Bool
 	mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
@@ -73,14 +73,14 @@ func gate(t *testing.T, sch s.Scheduler, r *recorder, until time.Duration) {
 	}, every(5*time.Second), s.WithID("gate"), s.WithPriority(100), s.WithMaxDrift(time.Hour))
 }
 
-func every(d time.Duration) s.Schedule { return s.WithIntervalSchedule(d) }
+func every(d time.Duration) s.Schedule { return s.Every(d) }
 
-func mustRegister(t *testing.T, sch s.Scheduler, task s.Task, schedule s.Schedule, opts ...s.SchedulingOption) {
+func mustRegister(t *testing.T, sch *s.Scheduler, task s.Task, schedule s.Schedule, opts ...s.SchedulingOption) {
 	t.Helper()
 	assert.NoError(t, sch.RegisterTask(task, schedule, opts...))
 }
 
-func start(t *testing.T, opts ...s.SchedulerOption) s.Scheduler {
+func start(t *testing.T, opts ...s.SchedulerOption) *s.Scheduler {
 	t.Helper()
 	sch := s.New(opts...)
 	assert.NoError(t, sch.Start(t.Context()))

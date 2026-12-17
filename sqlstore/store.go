@@ -181,11 +181,11 @@ func (s *Store) Load(ctx context.Context, taskID string) (crunner.TaskState, boo
 	}
 
 	state := crunner.TaskState{
-		TaskID:          taskID,
-		Count:           int(runCount),
-		SuccessfulCount: int(successCount),
-		ErrorCount:      int(errorCount),
-		LastError:       lastErrorText.String,
+		TaskID:    taskID,
+		Count:     int(runCount),
+		Succeeded: int(successCount),
+		Failed:    int(errorCount),
+		LastError: lastErrorText.String,
 	}
 	if state.Tags, err = decodeJSON(tags); err != nil {
 		return crunner.TaskState{}, false, fmt.Errorf("sqlstore: load %q: tags: %w", taskID, err)
@@ -193,7 +193,7 @@ func (s *Store) Load(ctx context.Context, taskID string) (crunner.TaskState, boo
 	for _, f := range []struct {
 		src any
 		dst *time.Time
-	}{{covered, &state.CoveredUntil}, {lastRun, &state.LastRunTime}, {lastSuccess, &state.LastSuccessfulRunTime}, {lastError, &state.LastErroredRunTime}} {
+	}{{covered, &state.CoveredUntil}, {lastRun, &state.LastRun}, {lastSuccess, &state.LastSuccess}, {lastError, &state.LastFailure}} {
 		if *f.dst, err = decodeTime(f.src); err != nil {
 			return crunner.TaskState{}, false, fmt.Errorf("sqlstore: load %q: %w", taskID, err)
 		}
@@ -216,8 +216,8 @@ func (s *Store) Record(ctx context.Context, state crunner.TaskState, inv crunner
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	args := []any{tags, enc(state.CoveredUntil), state.Count, state.SuccessfulCount, state.ErrorCount,
-		enc(state.LastRunTime), enc(state.LastSuccessfulRunTime), enc(state.LastErroredRunTime), nullable(state.LastError), now, state.TaskID}
+	args := []any{tags, enc(state.CoveredUntil), state.Count, state.Succeeded, state.Failed,
+		enc(state.LastRun), enc(state.LastSuccess), enc(state.LastFailure), nullable(state.LastError), now, state.TaskID}
 	res, err := tx.ExecContext(ctx, s.updateSQL, args...)
 	if err != nil {
 		return fmt.Errorf("sqlstore: record %q: %w", state.TaskID, err)
@@ -237,8 +237,8 @@ func (s *Store) Record(ctx context.Context, state crunner.TaskState, inv crunner
 		if err != nil {
 			return fmt.Errorf("sqlstore: record %q: annotations: %w", state.TaskID, err)
 		}
-		_, err = tx.ExecContext(ctx, s.insertInvocationSQL, state.TaskID, invTags, enc(inv.Window.Start), enc(inv.Window.End), enc(inv.ExpectedTriggerTime),
-			outcomeText(inv.Outcome), nullable(inv.Error), annotations, enc(inv.Started), enc(inv.Finished), enc(inv.SkippedAt), now, nullable(inv.InvocationID), max(inv.Attempt, 1))
+		_, err = tx.ExecContext(ctx, s.insertInvocationSQL, state.TaskID, invTags, enc(inv.Window.Start), enc(inv.Window.End), enc(inv.ExpectedAt),
+			outcomeText(inv.Outcome), nullable(inv.Error), annotations, enc(inv.StartedAt), enc(inv.FinishedAt), enc(inv.SkippedAt), now, nullable(inv.ID), max(inv.Attempt, 1))
 		if err != nil {
 			return fmt.Errorf("sqlstore: record %q: invocation: %w", state.TaskID, err)
 		}
@@ -260,11 +260,11 @@ func (s *Store) Delete(ctx context.Context, taskID string) error {
 
 func outcomeText(o crunner.Outcome) string {
 	switch o {
-	case crunner.Succeeded:
+	case crunner.OutcomeSucceeded:
 		return "succeeded"
-	case crunner.Failed:
+	case crunner.OutcomeFailed:
 		return "failed"
-	case crunner.Skipped:
+	case crunner.OutcomeSkipped:
 		return "skipped"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(o))

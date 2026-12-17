@@ -3,6 +3,7 @@ package crunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -18,13 +19,13 @@ type TaskState struct {
 	// CoveredUntil is the start of the task's next window: the end of its last successful window.
 	CoveredUntil time.Time
 
-	Count           int
-	SuccessfulCount int
-	ErrorCount      int
+	Count     int
+	Succeeded int
+	Failed    int
 
-	LastRunTime           time.Time
-	LastSuccessfulRunTime time.Time
-	LastErroredRunTime    time.Time
+	LastRun     time.Time
+	LastSuccess time.Time
+	LastFailure time.Time
 	// LastError is the text of the last error; error values themselves are not saved.
 	LastError string
 }
@@ -33,33 +34,49 @@ type TaskState struct {
 type Outcome int
 
 const (
-	Succeeded Outcome = iota
-	Failed
-	Skipped
+	// OutcomeSucceeded means the invocation's task returned nil.
+	OutcomeSucceeded Outcome = iota
+	// OutcomeFailed means the invocation's task returned an error, panicked or timed out.
+	OutcomeFailed
+	// OutcomeSkipped means the invocation was skipped because it would have started more than MaxDrift late.
+	OutcomeSkipped
 )
+
+// String returns "succeeded", "failed" or "skipped".
+func (o Outcome) String() string {
+	switch o {
+	case OutcomeSucceeded:
+		return "succeeded"
+	case OutcomeFailed:
+		return "failed"
+	case OutcomeSkipped:
+		return "skipped"
+	}
+	return fmt.Sprintf("Outcome(%d)", int(o))
+}
 
 // InvocationRecord describes one executed attempt or one invocation skipped for drift. A store may write
 // it to a log.
 type InvocationRecord struct {
 	TaskID string
 	Tags   map[string]string
-	// InvocationID is shared by all attempts of an invocation and Attempt numbers them from 1. A skipped
+	// ID identifies the invocation and is shared by all its attempts; Attempt numbers them from 1. A skipped
 	// invocation is attempt 1.
-	InvocationID string
-	Attempt      int
-	Window       Window
-	// ExpectedTriggerTime is when the invocation was due: the end of its window.
-	ExpectedTriggerTime time.Time
-	Outcome             Outcome
+	ID      string
+	Attempt int
+	Window  Window
+	// ExpectedAt is when the invocation was due: the end of its window.
+	ExpectedAt time.Time
+	Outcome    Outcome
 	// Error is the text of the invocation's error when Outcome is Failed.
 	Error string
 	// Annotations are what the task recorded with Invocation.Annotate, including when it failed or
 	// panicked. A skipped invocation has none.
 	Annotations map[string]string
-	// Started and Finished are set for executed invocations, SkippedAt for skipped ones.
-	Started   time.Time
-	Finished  time.Time
-	SkippedAt time.Time
+	// StartedAt and FinishedAt are set for executed invocations, SkippedAt for skipped ones.
+	StartedAt  time.Time
+	FinishedAt time.Time
+	SkippedAt  time.Time
 }
 
 // StateStore saves the progress of tasks so that they resume from their last successful window after a
@@ -91,6 +108,7 @@ func NewMemoryStateStore() *MemoryStateStore {
 	return &MemoryStateStore{states: make(map[string]TaskState)}
 }
 
+// Load returns the task's saved state, and false when there is none.
 func (m *MemoryStateStore) Load(_ context.Context, taskID string) (TaskState, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -98,6 +116,7 @@ func (m *MemoryStateStore) Load(_ context.Context, taskID string) (TaskState, bo
 	return state, ok, nil
 }
 
+// Record keeps state as the task's latest state and discards the invocation record.
 func (m *MemoryStateStore) Record(_ context.Context, state TaskState, _ InvocationRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -105,6 +124,7 @@ func (m *MemoryStateStore) Record(_ context.Context, state TaskState, _ Invocati
 	return nil
 }
 
+// Delete forgets the task's saved state.
 func (m *MemoryStateStore) Delete(_ context.Context, taskID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

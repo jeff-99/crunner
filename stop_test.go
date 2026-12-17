@@ -14,7 +14,7 @@ import (
 )
 
 // startStuckTask runs a scheduler with a task that ignores cancellation until release is closed.
-func startStuckTask(t *testing.T) (s.Scheduler, chan struct{}) {
+func startStuckTask(t *testing.T) (*s.Scheduler, chan struct{}) {
 	t.Helper()
 
 	scheduler := s.New()
@@ -31,7 +31,7 @@ func startStuckTask(t *testing.T) (s.Scheduler, chan struct{}) {
 			<-release
 			return nil
 		}),
-		s.WithIntervalSchedule(1*time.Second),
+		s.Every(1*time.Second),
 		s.WithID("stuck"),
 	))
 

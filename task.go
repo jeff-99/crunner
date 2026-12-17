@@ -9,6 +9,7 @@ import (
 // the task's tags and history, and Annotate to record what the invocation did.
 type Task func(ctx context.Context, inv *Invocation) error
 
+// SimpleTask adapts a function that does not need its invocation into a Task.
 func SimpleTask(f func(ctx context.Context) error) Task {
 	return func(ctx context.Context, inv *Invocation) error {
 		return f(ctx)
@@ -23,6 +24,7 @@ type PanicError struct {
 	Stack []byte
 }
 
+// Error reports the panic value.
 func (p *PanicError) Error() string {
 	return fmt.Sprintf("task panicked: %v", p.Value)
 }

@@ -33,14 +33,14 @@ func sameState(t *testing.T, want, got crunner.TaskState) {
 	assert.Equal(t, want.TaskID, got.TaskID)
 	assert.Equal(t, want.Tags, got.Tags)
 	assert.Equal(t, want.Count, got.Count)
-	assert.Equal(t, want.SuccessfulCount, got.SuccessfulCount)
-	assert.Equal(t, want.ErrorCount, got.ErrorCount)
+	assert.Equal(t, want.Succeeded, got.Succeeded)
+	assert.Equal(t, want.Failed, got.Failed)
 	assert.Equal(t, want.LastError, got.LastError)
 	for name, pair := range map[string][2]time.Time{
-		"CoveredUntil":          {want.CoveredUntil, got.CoveredUntil},
-		"LastRunTime":           {want.LastRunTime, got.LastRunTime},
-		"LastSuccessfulRunTime": {want.LastSuccessfulRunTime, got.LastSuccessfulRunTime},
-		"LastErroredRunTime":    {want.LastErroredRunTime, got.LastErroredRunTime},
+		"CoveredUntil": {want.CoveredUntil, got.CoveredUntil},
+		"LastRun":      {want.LastRun, got.LastRun},
+		"LastSuccess":  {want.LastSuccess, got.LastSuccess},
+		"LastFailure":  {want.LastFailure, got.LastFailure},
 	} {
 		assert.True(t, pair[0].Equal(pair[1]), "%s: want %s, got %s", name, pair[0], pair[1])
 		assert.True(t, pair[1].IsZero() || pair[1].Location() == time.UTC, "%s is returned in UTC", name)
@@ -59,18 +59,18 @@ func TestRoundTrip(t *testing.T) {
 		store, _ := newStore(t, fx)
 		ctx := context.Background()
 		state := crunner.TaskState{
-			TaskID:                "import",
-			Tags:                  map[string]string{"tenant_id": "t1"},
-			CoveredUntil:          at(0, 123456),
-			Count:                 3,
-			SuccessfulCount:       2,
-			ErrorCount:            1,
-			LastRunTime:           at(5, 654321),
-			LastSuccessfulRunTime: at(4, 1),
-			LastErroredRunTime:    at(5, 654321),
-			LastError:             "boom",
+			TaskID:       "import",
+			Tags:         map[string]string{"tenant_id": "t1"},
+			CoveredUntil: at(0, 123456),
+			Count:        3,
+			Succeeded:    2,
+			Failed:       1,
+			LastRun:      at(5, 654321),
+			LastSuccess:  at(4, 1),
+			LastFailure:  at(5, 654321),
+			LastError:    "boom",
 		}
-		require.NoError(t, store.Record(ctx, state, crunner.InvocationRecord{TaskID: "import", Outcome: crunner.Failed}))
+		require.NoError(t, store.Record(ctx, state, crunner.InvocationRecord{TaskID: "import", Outcome: crunner.OutcomeFailed}))
 		got, found, err := store.Load(ctx, "import")
 		require.NoError(t, err)
 		require.True(t, found)
@@ -94,12 +94,12 @@ func TestZeroTimesAndUnknownTask(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, found)
 
-		state := crunner.TaskState{TaskID: "t", CoveredUntil: at(1, 0), Count: 1, SuccessfulCount: 1, LastRunTime: at(1, 0)}
+		state := crunner.TaskState{TaskID: "t", CoveredUntil: at(1, 0), Count: 1, Succeeded: 1, LastRun: at(1, 0)}
 		require.NoError(t, store.Record(ctx, state, crunner.InvocationRecord{TaskID: "t"}))
 		got, found, err := store.Load(ctx, "t")
 		require.NoError(t, err)
 		require.True(t, found)
-		assert.True(t, got.LastErroredRunTime.IsZero())
+		assert.True(t, got.LastFailure.IsZero())
 		assert.Empty(t, got.Tags)
 		assert.Empty(t, got.LastError)
 	})
@@ -109,15 +109,15 @@ func TestInvocationIsStored(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		store, db := newStore(t, fx)
 		inv := crunner.InvocationRecord{
-			TaskID:              "t",
-			Tags:                map[string]string{"tenant_id": "t1"},
-			Window:              crunner.Window{Start: at(10, 0), End: at(20, 0)},
-			ExpectedTriggerTime: at(20, 0),
-			Outcome:             crunner.Failed,
-			Error:               "boom",
-			Annotations:         map[string]string{"export_id": "x-1"},
-			Started:             at(20, 0),
-			Finished:            at(22, 0),
+			TaskID:      "t",
+			Tags:        map[string]string{"tenant_id": "t1"},
+			Window:      crunner.Window{Start: at(10, 0), End: at(20, 0)},
+			ExpectedAt:  at(20, 0),
+			Outcome:     crunner.OutcomeFailed,
+			Error:       "boom",
+			Annotations: map[string]string{"export_id": "x-1"},
+			StartedAt:   at(20, 0),
+			FinishedAt:  at(22, 0),
 		}
 		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", Tags: inv.Tags}, inv))
 
@@ -378,11 +378,11 @@ func TestAttemptsGroupedByInvocation(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		store, db := newStore(t, fx)
 		for attempt := 1; attempt <= 3; attempt++ {
-			outcome := crunner.Failed
+			outcome := crunner.OutcomeFailed
 			if attempt == 3 {
-				outcome = crunner.Succeeded
+				outcome = crunner.OutcomeSucceeded
 			}
-			rec := crunner.InvocationRecord{TaskID: "t", InvocationID: "inv-1", Attempt: attempt, Outcome: outcome}
+			rec := crunner.InvocationRecord{TaskID: "t", ID: "inv-1", Attempt: attempt, Outcome: outcome}
 			require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t"}, rec))
 		}
 		rows, err := db.Query("SELECT invocation_id, attempt FROM crunner_invocations ORDER BY attempt")
