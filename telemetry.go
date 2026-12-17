@@ -53,8 +53,8 @@ func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
 // Signals: a span "crunner.run" per executed attempt; counters crunner.task.runs (per invocation),
 // crunner.task.retries and crunner.task.skips;
 // histograms crunner.task.run.duration and crunner.task.run.drift (seconds); gauges crunner.tasks.registered,
-// crunner.runs.active and crunner.runs.queued; and log records for failed runs, skips, suspensions,
-// schedule failures and task summaries. The task ID is a metric attribute: hosts that register unbounded
+// crunner.runs.active and crunner.runs.queued; and log records for failed runs, skips, suspensions and
+// schedule failures. The task ID is a metric attribute: hosts that register unbounded
 // numbers of tasks should drop it with a metric view. Tags and annotations go on spans only.
 type telemetry struct {
 	tracer trace.Tracer
@@ -243,12 +243,6 @@ func (t *telemetry) recordSuspension(ctx context.Context, inv *Invocation, failu
 func (t *telemetry) recordScheduleFailure(ctx context.Context, taskID string, err error) {
 	t.emit(ctx, log.SeverityError, "Failed to get next run time from schedule",
 		attribute.String("crunner.task.id", taskID), attribute.String("exception.message", err.Error()))
-}
-
-func (t *telemetry) recordSummary(ctx context.Context, taskID string, runs, success, errs int) {
-	t.emit(ctx, log.SeverityInfo, "Task summary",
-		attribute.String("crunner.task.id", taskID),
-		attribute.Int("crunner.runs", runs), attribute.Int("crunner.runs.success", success), attribute.Int("crunner.runs.error", errs))
 }
 
 // emit sends one log record. Run events pass the run's context so the record carries its trace context.

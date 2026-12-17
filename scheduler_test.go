@@ -986,7 +986,7 @@ func TestBlockingDriftSkipCallbackDoesNotBlockOtherTasks(t *testing.T) {
 }
 
 func TestStressConcurrentRegisterReplaceRemoveStop(t *testing.T) {
-	scheduler := s.New(s.WithSummaryInterval(time.Millisecond))
+	scheduler := s.New()
 	assert.NoError(t, scheduler.Start(t.Context()))
 
 	var stableRuns atomic.Int64

@@ -77,6 +77,20 @@ func TestCustomLoggerReceivesTaskAttribute(t *testing.T) {
 	assert.Contains(t, tasks, "job")
 }
 
+func TestNoPeriodicOutput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &recordingHandler{level: slog.LevelInfo}
+		w := newWindowLog()
+		sch := start(t, s.WithLogger(slog.New(h)))
+		mustRegister(t, sch, okTask(w), every(250*time.Millisecond), s.WithID("fast"))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.Greater(t, len(w.runs()), 200)
+		assert.Empty(t, h.snapshot())
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
 func TestTraceRecordsOnlyAtTraceLevel(t *testing.T) {
 	assert.Equal(t, slog.Level(-8), s.LevelTrace)
 

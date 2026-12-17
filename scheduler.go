@@ -64,12 +64,6 @@ func (s *internalScheduler) trace(msg string, attrs ...slog.Attr) {
 	}
 }
 
-func WithSummaryInterval(d time.Duration) SchedulerOption {
-	return func(o *internalScheduler) {
-		o.summaryInterval = d
-	}
-}
-
 // WithTaskTimeout sets the default timeout of every run (default 30 days). A task's own WithTimeout
 // overrides it. A value <= 0 disables the timeout: runs are then only cancelled when the scheduler stops.
 func WithTaskTimeout(d time.Duration) SchedulerOption {
@@ -434,7 +428,6 @@ type internalScheduler struct {
 	// guarded by lifecycleMu. A Stop that finds the scheduler stopping waits on it.
 	drained chan struct{}
 
-	summaryInterval time.Duration
 	taskTimeout     time.Duration
 	scheduleTimeout time.Duration
 	queueSize       int
@@ -597,11 +590,6 @@ type schedulingUnit struct {
 	onSkip      *SkipCallback
 	onRemoved   *RemovedCallback
 	onCompleted *CompletedCallback
-
-	// snapshot of counts at last summary report (read/written only from mainLoop goroutine)
-	lastReportedCount        int
-	lastReportedSuccessCount int
-	lastReportedErrorCount   int
 }
 
 func New(opts ...SchedulerOption) Scheduler {
@@ -609,7 +597,6 @@ func New(opts ...SchedulerOption) Scheduler {
 		wg:              &sync.WaitGroup{},
 		tasks:           sync.Map{},
 		logger:          discardLogger(),
-		summaryInterval: 30 * time.Second,
 		taskTimeout:     30 * 24 * time.Hour,
 		scheduleTimeout: time.Minute,
 		queueSize:       100,
@@ -1200,9 +1187,6 @@ func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) boo
 	if state.LastError != "" {
 		m.LastError = errors.New(state.LastError)
 	}
-	su.lastReportedCount = m.Count
-	su.lastReportedSuccessCount = m.SuccessfulCount
-	su.lastReportedErrorCount = m.ErrorCount
 	su.publish()
 	return true
 }
@@ -1358,49 +1342,11 @@ func (s *internalScheduler) isRegistered(su *schedulingUnit) bool {
 	return isUnit && currentUnit == su
 }
 
-func (s *internalScheduler) emitTaskSummaries() {
-	s.tasks.Range(func(key, value interface{}) bool {
-		su := value.(*schedulingUnit)
-		meta := su.meta
-
-		runsDelta := meta.Count - su.lastReportedCount
-		successDelta := meta.SuccessfulCount - su.lastReportedSuccessCount
-		errorDelta := meta.ErrorCount - su.lastReportedErrorCount
-
-		// Only log if there was any activity in this period
-		if runsDelta > 0 {
-			attrs := []slog.Attr{
-				slog.String("task", su.ID()),
-				slog.Int("runs", runsDelta),
-				slog.Int("success", successDelta),
-				slog.Int("errors", errorDelta),
-				slog.Int("totalRuns", meta.Count),
-				slog.Int("totalSuccess", meta.SuccessfulCount),
-				slog.Int("totalErrors", meta.ErrorCount),
-			}
-			if meta.LastError != nil {
-				attrs = append(attrs, slog.String("lastError", meta.LastError.Error()))
-			}
-			s.log(slog.LevelInfo, "Task summary", attrs...)
-			s.tel.recordSummary(s.currentCtx(), su.ID(), runsDelta, successDelta, errorDelta)
-		}
-
-		su.lastReportedCount = meta.Count
-		su.lastReportedSuccessCount = meta.SuccessfulCount
-		su.lastReportedErrorCount = meta.ErrorCount
-
-		return true
-	})
-}
-
 func (s *internalScheduler) mainLoop() {
 	s.trace("Scheduler main loop started")
 	defer s.trace("Scheduler main loop stopped") // Log when loop exits
 
 	loopCtx := s.currentCtx()
-
-	summaryTicker := time.NewTicker(s.summaryInterval)
-	defer summaryTicker.Stop()
 
 	// Units whose timers this loop owns, by task ID. Only the main loop touches
 	// unit timers; on exit it stops every one of them.
@@ -1444,11 +1390,7 @@ func (s *internalScheduler) mainLoop() {
 			s.trace("Mainloop: Context canceled, shutting down")
 			return // Exit loop
 
-		// Case 2: Periodic task summary
-		case <-summaryTicker.C:
-			s.emitTaskSummaries()
-
-		// Case 3: New task registration or reschedule request (from RegisterTask or rescheduling after execution)
+		// Case 2: New task registration or reschedule request (from RegisterTask or rescheduling after execution)
 		case receivedUnit := <-s.newTaskCh:
 			// Check if the received unit is still the one registered for its ID.
 			if currentVal, ok := s.tasks.Load(receivedUnit.ID()); ok {
@@ -1469,7 +1411,7 @@ func (s *internalScheduler) mainLoop() {
 				s.trace("Mainloop: Received schedule request for removed task, ignoring", slog.String("task", receivedUnit.ID()))
 			}
 
-		// Case 3b: A task run finished
+		// Case 3: A task run finished
 		case r := <-s.doneCh:
 			if s.running > 0 {
 				s.running--
