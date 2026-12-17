@@ -3,6 +3,7 @@ package crunner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -37,7 +38,7 @@ func WithMeterProvider(mp metric.MeterProvider) SchedulerOption {
 }
 
 // WithLoggerProvider sets the OpenTelemetry logger provider used for log records of significant scheduler
-// events (default: the global one). The zerolog logger set with WithLogger is unaffected.
+// events (default: the global one). The slog logger set with WithLogger is unaffected.
 func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
 	return func(o *internalScheduler) {
 		if lp != nil {
@@ -128,7 +129,7 @@ func (t *telemetry) observe(s *internalScheduler) {
 		return nil
 	}, t.registered, t.active, t.queued)
 	if err != nil {
-		s.logger.Warn().Err(err).Msg("Failed to register OpenTelemetry gauge callback")
+		s.log(slog.LevelWarn, "Failed to register OpenTelemetry gauge callback", slog.Any("error", err))
 		return
 	}
 	t.registration = reg

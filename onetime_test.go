@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 
 	s "github.com/jeff-99/crunner"
@@ -142,7 +142,7 @@ func TestScheduleErrorsOtherThanNoMoreRunsKeepTaskRegistered(t *testing.T) {
 		var logs lockedBuffer
 		w := newWindowLog()
 		var done completions
-		sch := start(t, s.WithLogger(zerolog.New(&logs)))
+		sch := start(t, s.WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
 		mustRegister(t, sch, okTask(w), brokenSchedule{errors.New("nope")}, s.WithID("broken"), done.cb())
 
 		time.Sleep(time.Minute)
@@ -160,12 +160,12 @@ func TestCustomScheduleReturningNoMoreRunsCompletesQuietly(t *testing.T) {
 		var logs lockedBuffer
 		w := newWindowLog()
 		var done completions
-		sch := start(t, s.WithLogger(zerolog.New(&logs).Level(zerolog.InfoLevel)))
+		sch := start(t, s.WithLogger(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))))
 		mustRegister(t, sch, okTask(w), brokenSchedule{fmt.Errorf("wrapped: %w", s.ErrNoMoreRuns)}, s.WithID("custom"), done.cb())
 
 		synctest.Wait()
 		assert.Empty(t, sch.ScheduledTasks())
-		assert.NotContains(t, logs.String(), `"level":"error"`)
+		assert.NotContains(t, logs.String(), `"level":"ERROR"`)
 		if got := done.get(); assert.Len(t, got, 1) {
 			assert.Equal(t, s.CompletedScheduleExhausted, got[0].reason)
 		}

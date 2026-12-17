@@ -3,6 +3,8 @@ package crunner_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -97,4 +99,27 @@ func ExampleWithTracerProvider() {
 
 	// Output:
 	// telemetry configured
+}
+
+// The scheduler logs through a standard-library *slog.Logger and discards all output by default. Its most
+// verbose messages use LevelTrace, which sits below debug, so set it as the handler's minimum level to see them.
+func ExampleWithLogger() {
+	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: s.LevelTrace,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.LevelKey && a.Value.Any().(slog.Level) == s.LevelTrace {
+				a.Value = slog.StringValue("TRACE")
+			}
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})
+	scheduler := s.New(s.WithLogger(slog.New(handler)))
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error { return nil },
+		s.WithIntervalSchedule(time.Minute), s.WithID("report"))
+
+	// Output:
+	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report
 }

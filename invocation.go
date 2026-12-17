@@ -1,11 +1,11 @@
 package crunner
 
 import (
+	"context"
+	"log/slog"
 	"maps"
 	"sync"
 	"time"
-
-	"github.com/rs/zerolog"
 )
 
 // Window is the span of time one invocation of a task covers: [Start, End).
@@ -65,7 +65,7 @@ type Invocation struct {
 	started  time.Time
 	tags     map[string]string
 	stats    Stats
-	logger   zerolog.Logger
+	logger   *slog.Logger
 
 	mu          sync.Mutex
 	sealed      bool
@@ -96,7 +96,7 @@ func (i *Invocation) Annotate(key, value string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.sealed {
-		i.logger.Debug().Str("task", i.taskID).Str("key", key).Msg("Annotation ignored: the invocation has ended")
+		i.logger.LogAttrs(context.Background(), slog.LevelDebug, "Annotation ignored: the invocation has ended", slog.String("task", i.taskID), slog.String("key", key))
 		return
 	}
 	if i.annotations == nil {

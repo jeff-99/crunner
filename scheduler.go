@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"runtime/debug"
 	"sort"
@@ -12,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
@@ -32,9 +32,35 @@ const (
 
 type SchedulerOption func(*internalScheduler)
 
-func WithLogger(logger zerolog.Logger) SchedulerOption {
+// LevelTrace is the log level of the scheduler's most verbose internal messages, below debug.
+// Set it as the handler's minimum level to see them.
+const LevelTrace = slog.Level(-8)
+
+// WithLogger sets the logger of the scheduler. A nil logger, like no logger at all, discards all output.
+//
+// Breaking change: this used to take a zerolog.Logger. Wrap a zerolog logger with an existing
+// slog-to-zerolog handler bridge and pass slog.New(handler). Durations are logged with slog.Duration,
+// not as zerolog's numeric milliseconds.
+func WithLogger(logger *slog.Logger) SchedulerOption {
 	return func(o *internalScheduler) {
+		if logger == nil {
+			logger = discardLogger()
+		}
 		o.logger = logger
+	}
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.DiscardHandler)
+}
+
+func (s *internalScheduler) log(level slog.Level, msg string, attrs ...slog.Attr) {
+	s.logger.LogAttrs(context.Background(), level, msg, attrs...)
+}
+
+func (s *internalScheduler) trace(msg string, attrs ...slog.Attr) {
+	if s.logger.Enabled(context.Background(), LevelTrace) {
+		s.logger.LogAttrs(context.Background(), LevelTrace, msg, attrs...)
 	}
 }
 
@@ -389,7 +415,7 @@ func (s *internalScheduler) currentCtx() context.Context {
 
 type internalScheduler struct {
 	wg     *sync.WaitGroup
-	logger zerolog.Logger
+	logger *slog.Logger
 
 	// run holds the context of the current (or last) Start; it is replaced by Start and read from any goroutine.
 	run atomic.Pointer[runState]
@@ -582,7 +608,7 @@ func New(opts ...SchedulerOption) Scheduler {
 	scheduler := &internalScheduler{
 		wg:              &sync.WaitGroup{},
 		tasks:           sync.Map{},
-		logger:          zerolog.Nop(), // Initialize with Nop logger by default
+		logger:          discardLogger(),
 		summaryInterval: 30 * time.Second,
 		taskTimeout:     30 * 24 * time.Hour,
 		scheduleTimeout: time.Minute,
@@ -653,7 +679,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 	// Swap the new unit in atomically; exactly the unit it displaced (if any) is cancelled.
 	id := newSchedulingUnit.ID()
 	if previous, loaded := s.tasks.Swap(id, newSchedulingUnit); loaded {
-		s.logger.Trace().Str("task", id).Msg("Overwriting existing task registration")
+		s.trace("Overwriting existing task registration", slog.String("task", id))
 		// The main loop stops the overwritten unit's timer when it sees the new unit;
 		// a stale timer that fires first is dropped by the main loop's identity check.
 		if existingUnit, ok := previous.(*schedulingUnit); ok && existingUnit.onRemoved != nil {
@@ -661,7 +687,7 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 			if c := s.currentCtx(); c != nil {
 				callbackCtx = c
 			}
-			s.logger.Trace().Str("task", id).Msg("Calling removed callback for overwritten task")
+			s.trace("Calling removed callback for overwritten task", slog.String("task", id))
 			f := *existingUnit.onRemoved
 			go f(callbackCtx) // Run in a goroutine to avoid blocking registration
 		}
@@ -672,12 +698,12 @@ func (s *internalScheduler) RegisterTask(task Task, schedule Schedule, options .
 	if s.state.Load() == stateRunning {
 		select {
 		case <-s.currentCtx().Done():
-			s.logger.Warn().Str("task", id).Msg("Scheduler context done, cannot schedule newly registered task")
+			s.log(slog.LevelWarn, "Scheduler context done, cannot schedule newly registered task", slog.String("task", id))
 		case s.newTaskCh <- newSchedulingUnit:
-			s.logger.Trace().Str("task", id).Msg("New/overwritten task sent for scheduling")
+			s.trace("New/overwritten task sent for scheduling", slog.String("task", id))
 		}
 	} else {
-		s.logger.Trace().Str("task", id).Msg("Scheduler not running, task registered but not scheduled yet")
+		s.trace("Scheduler not running, task registered but not scheduled yet", slog.String("task", id))
 	}
 
 	return nil
@@ -693,16 +719,16 @@ func (s *internalScheduler) scheduleTask(su *schedulingUnit) {
 // it and ends at the first point of the schedule after now.
 func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	if s.state.Load() != stateRunning {
-		s.logger.Trace().Str("task", su.ID()).Msg("Scheduler not running, skipping task scheduling")
+		s.trace("Scheduler not running, skipping task scheduling", slog.String("task", su.ID()))
 		return
 	}
 
 	if su.suspended {
-		s.logger.Trace().Str("task", su.ID()).Msg("Task is suspended, not scheduling")
+		s.trace("Task is suspended, not scheduling", slog.String("task", su.ID()))
 		return
 	}
 
-	s.logger.Trace().Str("task", su.ID()).Msg("Scheduling task")
+	s.trace("Scheduling task", slog.String("task", su.ID()))
 	// Captured here, on the main loop, so that a timer left over from a previous Start cannot read the context of a later one.
 	schedCtx := s.currentCtx()
 	ctx, cancel := withOptionalTimeout(schedCtx, s.scheduleTimeout)
@@ -749,12 +775,12 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 		}
 	}
 	if errors.Is(err, ErrNoMoreRuns) {
-		s.logger.Debug().Str("task", su.ID()).Msg("Schedule has no more runs")
+		s.log(slog.LevelDebug, "Schedule has no more runs", slog.String("task", su.ID()))
 		s.complete(su, CompletedScheduleExhausted)
 		return
 	}
 	if err != nil {
-		s.logger.Error().Err(err).Str("task", su.ID()).Time("windowStart", triggerWindowStart).Msg("Failed to get next run time from schedule")
+		s.log(slog.LevelError, "Failed to get next run time from schedule", slog.Any("error", err), slog.String("task", su.ID()), slog.Time("windowStart", triggerWindowStart))
 		s.tel.recordScheduleFailure(schedCtx, su.ID(), err)
 		su.nextRun = time.Time{}
 		su.publish()
@@ -775,7 +801,7 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	if isBackfill && !triggerWindowEnd.After(now) {
 		expectedTriggerTime = now
 		su.backfilling = true
-		s.logger.Trace().Str("task", su.ID()).Time("windowStart", triggerWindowStart).Time("windowEnd", triggerWindowEnd).Msg("Task is backfilling")
+		s.trace("Task is backfilling", slog.String("task", su.ID()), slog.Time("windowStart", triggerWindowStart), slog.Time("windowEnd", triggerWindowEnd))
 	} else {
 		// Drift is measured from the window end, so a run delayed by its own previous run counts as late.
 		expectedTriggerTime = triggerWindowEnd
@@ -793,10 +819,10 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 	if su.backfilling && fireAfter < 0 {
 		fireAfter = 0
 	} else if !su.backfilling && fireAfter < 0 {
-		s.logger.Warn().Str("task", su.ID()).Time("expectedTriggerTime", expectedTriggerTime).Dur("fireAfter", fireAfter).Msg("Normal task's expected trigger time is in the past. Firing immediately.")
+		s.log(slog.LevelWarn, "Normal task's expected trigger time is in the past. Firing immediately.", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Duration("fireAfter", fireAfter))
 		fireAfter = 0
 	} else if fireAfter < 0 {
-		s.logger.Error().Str("task", su.ID()).Time("expectedTriggerTime", expectedTriggerTime).Dur("fireAfter", fireAfter).Msg("Unexpected negative fireAfter duration. Setting to 0.")
+		s.log(slog.LevelError, "Unexpected negative fireAfter duration. Setting to 0.", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Duration("fireAfter", fireAfter))
 		fireAfter = 0
 	}
 
@@ -807,7 +833,7 @@ func (s *internalScheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.
 		}
 	}
 
-	s.logger.Debug().Str("task", su.ID()).Str("fireAfter", fireAfter.String()).Time("expectedTriggerTime", expectedTriggerTime).Time("now", now).Bool("backfilling", su.backfilling).Time("windowStart", triggerWindowStart).Time("windowEnd", triggerWindowEnd).Msg("Scheduling task timer")
+	s.log(slog.LevelDebug, "Scheduling task timer", slog.String("task", su.ID()), slog.String("fireAfter", fireAfter.String()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Time("now", now), slog.Bool("backfilling", su.backfilling), slog.Time("windowStart", triggerWindowStart), slog.Time("windowEnd", triggerWindowEnd))
 
 	s.armTimer(su, schedCtx, fireAfter)
 	su.nextRun = now.Add(fireAfter)
@@ -823,17 +849,17 @@ func (s *internalScheduler) armTimer(su *schedulingUnit, schedCtx context.Contex
 	su.timer = time.AfterFunc(fireAfter, func() {
 		fireTime := time.Now()
 		if s.state.Load() != stateRunning {
-			s.logger.Trace().Str("task", su.ID()).Msg("Timer fired but scheduler not running.")
+			s.trace("Timer fired but scheduler not running.", slog.String("task", su.ID()))
 			return
 		}
-		s.logger.Trace().Str("task", su.ID()).Time("fireTime", fireTime).Time("expectedTriggerTime", expectedTriggerTime).Msg("Task timer fired")
+		s.trace("Task timer fired", slog.String("task", su.ID()), slog.Time("fireTime", fireTime), slog.Time("expectedTriggerTime", expectedTriggerTime))
 
 		select {
 		case <-schedCtx.Done():
-			s.logger.Trace().Str("task", su.ID()).Msg("Scheduler context done, not queueing task")
+			s.trace("Scheduler context done, not queueing task", slog.String("task", su.ID()))
 			return
 		case s.tasksIn <- su:
-			s.logger.Trace().Str("task", su.ID()).Msg("Task queued for execution")
+			s.trace("Task queued for execution", slog.String("task", su.ID()))
 		}
 	})
 }
@@ -859,7 +885,7 @@ func (s *internalScheduler) startInvocation(ctx context.Context, su *schedulingU
 	end := su.meta.TriggerWindowEnd
 	nextTick, err := su.schedule.Next(ctx, su.meta.TriggerWindowStart, &end)
 	if err != nil {
-		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to compute the next scheduled time; the invocation is not retried")
+		s.log(slog.LevelError, "Failed to compute the next scheduled time; the invocation is not retried", slog.Any("error", err), slog.String("task", su.ID()))
 		return
 	}
 	su.retryable = true
@@ -872,7 +898,7 @@ func (s *internalScheduler) startInvocation(ctx context.Context, su *schedulingU
 // processTask handles a fired timer: a run that is already too late is skipped, any other run joins the
 // ready queue and starts as soon as a slot is free.
 func (s *internalScheduler) processTask(su *schedulingUnit) {
-	s.logger.Trace().Str("task", su.ID()).Time("windowStart", su.meta.TriggerWindowStart).Time("windowEnd", su.meta.TriggerWindowEnd).Msg("Processing task")
+	s.trace("Processing task", slog.String("task", su.ID()), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
 	if su.queued {
 		return
 	}
@@ -912,7 +938,7 @@ func (s *internalScheduler) dropLate(su *schedulingUnit, now time.Time) {
 // Nothing is recorded: the failed attempt already was.
 func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
 	inv, err := su.lastAttemptInv, su.lastAttemptErr
-	s.logger.Warn().Err(err).Str("task", su.ID()).Int("attempt", su.attempt).Msg("Retry dropped: it could not start within MaxDrift")
+	s.log(slog.LevelWarn, "Retry dropped: it could not start within MaxDrift", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("attempt", su.attempt))
 
 	failedEnd := su.meta.TriggerWindowEnd
 	s.applyOutcome(su, inv.StartedAt(), err)
@@ -937,7 +963,7 @@ func (s *internalScheduler) abandonRetry(su *schedulingUnit) {
 // asynchronously and the run's window is merged into the next one.
 func (s *internalScheduler) skipRun(su *schedulingUnit, now time.Time) {
 	drift := now.Sub(su.meta.ExpectedTriggerTime)
-	s.logger.Warn().Str("task", su.ID()).Time("expectedTriggerTime", su.meta.ExpectedTriggerTime).Time("actualTime", now).Dur("drift", drift).Dur("maxDrift", su.options.MaxDrift).Time("windowStart", su.meta.TriggerWindowStart).Time("windowEnd", su.meta.TriggerWindowEnd).Msg("Task run skipped due to excessive drift; its window is merged into the next run")
+	s.log(slog.LevelWarn, "Task run skipped due to excessive drift; its window is merged into the next run", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", su.meta.ExpectedTriggerTime), slog.Time("actualTime", now), slog.Duration("drift", drift), slog.Duration("maxDrift", su.options.MaxDrift), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
 
 	su.consecutiveSkips++
 
@@ -993,7 +1019,7 @@ func (s *internalScheduler) dispatch() {
 		su.queued = false
 
 		if !s.isRegistered(su) {
-			s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Queued run of overwritten or removed task dropped")
+			s.trace("Mainloop: Queued run of overwritten or removed task dropped", slog.String("task", su.ID()))
 			s.release(su)
 			continue
 		}
@@ -1029,7 +1055,7 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 	su.nextRun = time.Time{}
 	su.publish()
 
-	s.logger.Trace().Str("task", su.ID()).Msg("Task running")
+	s.trace("Task running", slog.String("task", su.ID()))
 
 	s.wg.Add(1)
 	go func(taskUnit *schedulingUnit) {
@@ -1064,20 +1090,20 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 		s.tel.endRun(ctx, span, inv, annotations, finished, err, retryAt)
 
 		if retry {
-			s.logger.Warn().Err(err).Str("task", taskUnit.ID()).Int("attempt", inv.Attempt()).Time("retryAt", retryAt).Msg("Task attempt failed; retrying")
+			s.log(slog.LevelWarn, "Task attempt failed; retrying", slog.Any("error", err), slog.String("task", taskUnit.ID()), slog.Int("attempt", inv.Attempt()), slog.Time("retryAt", retryAt))
 		} else if err != nil {
-			logEvent := s.logger.Error().Err(err).Str("task", taskUnit.ID())
+			attrs := []slog.Attr{slog.Any("error", err), slog.String("task", taskUnit.ID())}
 			var panicErr *PanicError
 			if errors.As(err, &panicErr) {
-				logEvent = logEvent.Bytes("stack", panicErr.Stack)
+				attrs = append(attrs, slog.String("stack", string(panicErr.Stack)))
 			}
-			logEvent.Msg("Task execution failed")
+			s.log(slog.LevelError, "Task execution failed", attrs...)
 			if taskUnit.onError != nil {
 				f := *taskUnit.onError
 				f(ctx, inv, err)
 			}
 		} else {
-			s.logger.Debug().Str("task", taskUnit.ID()).Str("finished_time", finished.Format(time.RFC3339)).Str("start_time", now.Format(time.RFC3339)).Str("duration", finished.Sub(now).String()).Msgf("Task finished successfully")
+			s.log(slog.LevelDebug, "Task finished successfully", slog.String("task", taskUnit.ID()), slog.String("finished_time", finished.Format(time.RFC3339)), slog.String("start_time", now.Format(time.RFC3339)), slog.String("duration", finished.Sub(now).String()))
 			if taskUnit.onSuccess != nil {
 				f := *taskUnit.onSuccess
 				f(ctx, inv)
@@ -1086,9 +1112,9 @@ func (s *internalScheduler) startRun(su *schedulingUnit, now time.Time) {
 
 		select {
 		case <-schedCtx.Done():
-			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Scheduler context done, not reporting run result.")
+			s.trace("Scheduler context done, not reporting run result.", slog.String("task", taskUnit.ID()))
 		case s.doneCh <- runResult{unit: taskUnit, inv: inv, annotations: annotations, start: now, finished: finished, err: err, retry: retry, retryAt: retryAt}:
-			s.logger.Trace().Str("task", taskUnit.ID()).Msg("Run result sent to main loop.")
+			s.trace("Run result sent to main loop.", slog.String("task", taskUnit.ID()))
 		}
 	}(su)
 }
@@ -1107,10 +1133,10 @@ func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason
 	su.publish()
 	s.release(su)
 	if !s.tasks.CompareAndDelete(su.ID(), su) {
-		s.logger.Trace().Str("task", su.ID()).Msg("Completed task was already removed or replaced")
+		s.trace("Completed task was already removed or replaced", slog.String("task", su.ID()))
 		return
 	}
-	s.logger.Info().Str("task", su.ID()).Stringer("reason", reason).Int("runs", su.meta.Count).Msg("Task completed; its saved state is kept")
+	s.log(slog.LevelInfo, "Task completed; its saved state is kept", slog.String("task", su.ID()), slog.String("reason", reason.String()), slog.Int("runs", su.meta.Count))
 
 	if su.onCompleted == nil {
 		return
@@ -1128,7 +1154,7 @@ func (s *internalScheduler) complete(su *schedulingUnit, reason CompletionReason
 
 // suspend stops scheduling a unit that failed too often and reports it to the suspend callback.
 func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
-	s.logger.Error().Err(err).Str("task", su.ID()).Int("failures", su.consecutiveFailures).Msg("Task suspended after too many consecutive failures; register it again to resume")
+	s.log(slog.LevelError, "Task suspended after too many consecutive failures; register it again to resume", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("failures", su.consecutiveFailures))
 	su.suspended = true
 	su.nextRun = time.Time{}
 	su.publish()
@@ -1152,7 +1178,7 @@ func (s *internalScheduler) suspend(su *schedulingUnit, inv *Invocation, err err
 func (s *internalScheduler) restore(ctx context.Context, su *schedulingUnit) bool {
 	state, found, err := s.stateStore.Load(ctx, su.ID())
 	if err != nil {
-		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to load task state; task is not scheduled until the next Start")
+		s.log(slog.LevelError, "Failed to load task state; task is not scheduled until the next Start", slog.Any("error", err), slog.String("task", su.ID()))
 		su.nextRun = time.Time{}
 		su.publish()
 		return false
@@ -1223,7 +1249,7 @@ func (s *internalScheduler) record(su *schedulingUnit, run InvocationRecord) {
 	ctx, cancel := withOptionalTimeout(s.currentCtx(), s.scheduleTimeout)
 	defer cancel()
 	if err := s.stateStore.Record(ctx, state, run); err != nil {
-		s.logger.Error().Err(err).Str("task", su.ID()).Msg("Failed to save task state")
+		s.log(slog.LevelError, "Failed to save task state", slog.Any("error", err), slog.String("task", su.ID()))
 	}
 }
 
@@ -1243,7 +1269,7 @@ func (s *internalScheduler) handleRunResult(r runResult) {
 	su.publish()
 
 	if !s.isRegistered(su) {
-		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Run result for overwritten or removed task, not rescheduling")
+		s.trace("Mainloop: Run result for overwritten or removed task, not rescheduling", slog.String("task", su.ID()))
 		return
 	}
 	run := InvocationRecord{Outcome: Succeeded, Annotations: r.annotations, Started: r.start, Finished: r.finished}
@@ -1273,7 +1299,7 @@ func (s *internalScheduler) handleRetry(r runResult) {
 
 	schedCtx := s.currentCtx()
 	if !s.isRegistered(su) || schedCtx.Err() != nil {
-		s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Retry for overwritten or removed task, not scheduling")
+		s.trace("Mainloop: Retry for overwritten or removed task, not scheduling", slog.String("task", su.ID()))
 		return
 	}
 	s.record(su, InvocationRecord{Outcome: Failed, Error: r.err.Error(), Annotations: r.annotations, Started: r.start, Finished: r.finished})
@@ -1343,20 +1369,19 @@ func (s *internalScheduler) emitTaskSummaries() {
 
 		// Only log if there was any activity in this period
 		if runsDelta > 0 {
-			logEvent := s.logger.Info().
-				Str("task", su.ID()).
-				Int("runs", runsDelta).
-				Int("success", successDelta).
-				Int("errors", errorDelta).
-				Int("totalRuns", meta.Count).
-				Int("totalSuccess", meta.SuccessfulCount).
-				Int("totalErrors", meta.ErrorCount)
-
-			if meta.LastError != nil {
-				logEvent = logEvent.Str("lastError", meta.LastError.Error())
+			attrs := []slog.Attr{
+				slog.String("task", su.ID()),
+				slog.Int("runs", runsDelta),
+				slog.Int("success", successDelta),
+				slog.Int("errors", errorDelta),
+				slog.Int("totalRuns", meta.Count),
+				slog.Int("totalSuccess", meta.SuccessfulCount),
+				slog.Int("totalErrors", meta.ErrorCount),
 			}
-
-			logEvent.Msg("Task summary")
+			if meta.LastError != nil {
+				attrs = append(attrs, slog.String("lastError", meta.LastError.Error()))
+			}
+			s.log(slog.LevelInfo, "Task summary", attrs...)
 			s.tel.recordSummary(s.currentCtx(), su.ID(), runsDelta, successDelta, errorDelta)
 		}
 
@@ -1369,8 +1394,8 @@ func (s *internalScheduler) emitTaskSummaries() {
 }
 
 func (s *internalScheduler) mainLoop() {
-	s.logger.Trace().Msg("Scheduler main loop started")
-	defer s.logger.Trace().Msg("Scheduler main loop stopped") // Log when loop exits
+	s.trace("Scheduler main loop started")
+	defer s.trace("Scheduler main loop stopped") // Log when loop exits
 
 	loopCtx := s.currentCtx()
 
@@ -1416,7 +1441,7 @@ func (s *internalScheduler) mainLoop() {
 		select {
 		// Case 1: Context canceled (Stop() was called)
 		case <-loopCtx.Done():
-			s.logger.Trace().Msg("Mainloop: Context canceled, shutting down")
+			s.trace("Mainloop: Context canceled, shutting down")
 			return // Exit loop
 
 		// Case 2: Periodic task summary
@@ -1429,7 +1454,7 @@ func (s *internalScheduler) mainLoop() {
 			if currentVal, ok := s.tasks.Load(receivedUnit.ID()); ok {
 				if currentUnit, isUnit := currentVal.(*schedulingUnit); isUnit && currentUnit == receivedUnit {
 					// Only schedule if the received unit is the currently registered one.
-					s.logger.Trace().Str("task", receivedUnit.ID()).Msg("Mainloop: Received schedule/reschedule request")
+					s.trace("Mainloop: Received schedule/reschedule request", slog.String("task", receivedUnit.ID()))
 					if prev := owned[receivedUnit.ID()]; prev != nil && prev != receivedUnit {
 						release(prev) // superseded by an overwrite
 					}
@@ -1437,11 +1462,11 @@ func (s *internalScheduler) mainLoop() {
 					s.scheduleTask(receivedUnit) // Calculate next run time and set timer
 				} else {
 					// Task was overwritten before this schedule request was processed.
-					s.logger.Trace().Str("task", receivedUnit.ID()).Msg("Mainloop: Received schedule request for overwritten task, ignoring")
+					s.trace("Mainloop: Received schedule request for overwritten task, ignoring", slog.String("task", receivedUnit.ID()))
 				}
 			} else {
 				// Task was removed before this schedule request was processed.
-				s.logger.Trace().Str("task", receivedUnit.ID()).Msg("Mainloop: Received schedule request for removed task, ignoring")
+				s.trace("Mainloop: Received schedule request for removed task, ignoring", slog.String("task", receivedUnit.ID()))
 			}
 
 		// Case 3b: A task run finished
@@ -1461,16 +1486,16 @@ func (s *internalScheduler) mainLoop() {
 			if currentVal, ok := s.tasks.Load(su.ID()); ok {
 				if currentUnit, isUnit := currentVal.(*schedulingUnit); isUnit && currentUnit == su {
 					// Only process if the received unit is the currently registered one.
-					s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Received ready task")
+					s.trace("Mainloop: Received ready task", slog.String("task", su.ID()))
 					s.processTask(su) // Process the task (check drift, run in goroutine)
 				} else {
 					// The task was overwritten between timer firing and processing. Ignore.
-					s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Received ready task for overwritten task, ignoring")
+					s.trace("Mainloop: Received ready task for overwritten task, ignoring", slog.String("task", su.ID()))
 					release(su)
 				}
 			} else {
 				// The task was removed between timer firing and processing. Ignore.
-				s.logger.Trace().Str("task", su.ID()).Msg("Mainloop: Received ready task for removed task, ignoring")
+				s.trace("Mainloop: Received ready task for removed task, ignoring", slog.String("task", su.ID()))
 				release(su)
 			}
 		}
@@ -1483,14 +1508,14 @@ func (s *internalScheduler) Start(ctx context.Context) error {
 
 	if currentState := s.state.Load(); currentState != stateIdle {
 		if currentState == stateRunning {
-			s.logger.Trace().Msg("Scheduler already running")
+			s.trace("Scheduler already running")
 			return fmt.Errorf("scheduler already running")
 		}
-		s.logger.Warn().Int32("state", currentState).Msg("Scheduler cannot start from current state")
+		s.log(slog.LevelWarn, "Scheduler cannot start from current state", slog.Int("state", int(currentState)))
 		return fmt.Errorf("scheduler cannot start from state %d", currentState)
 	}
 
-	s.logger.Trace().Msg("Starting scheduler")
+	s.trace("Starting scheduler")
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s.run.Store(&runState{ctx: runCtx, cancel: cancel})
@@ -1507,10 +1532,10 @@ func (s *internalScheduler) Start(ctx context.Context) error {
 		schedulingUnit := value.(*schedulingUnit)
 		select {
 		case <-runCtx.Done():
-			s.logger.Trace().Msg("Scheduler context done during initial task registration")
+			s.trace("Scheduler context done during initial task registration")
 			return false
 		case s.newTaskCh <- schedulingUnit:
-			s.logger.Trace().Str("task", schedulingUnit.ID()).Msg("Existing task queued for scheduling on start")
+			s.trace("Existing task queued for scheduling on start", slog.String("task", schedulingUnit.ID()))
 		}
 		return true
 	})
@@ -1532,10 +1557,10 @@ func (s *internalScheduler) Stop(ctx context.Context) error {
 	// stopping state instead of blocking on a slow shutdown.
 	select {
 	case <-drained:
-		s.logger.Trace().Msg("Scheduler stopped")
+		s.trace("Scheduler stopped")
 		return nil
 	case <-ctx.Done():
-		s.logger.Warn().Msg("Stop gave up waiting for running tasks")
+		s.log(slog.LevelWarn, "Stop gave up waiting for running tasks")
 		return fmt.Errorf("crunner: stop: %w", ctx.Err())
 	}
 }
@@ -1549,18 +1574,18 @@ func (s *internalScheduler) beginStop() (<-chan struct{}, error) {
 	if !s.state.CompareAndSwap(stateRunning, stateStopping) {
 		switch currentState := s.state.Load(); currentState {
 		case stateIdle:
-			s.logger.Trace().Msg("Scheduler already stopped")
+			s.trace("Scheduler already stopped")
 			return nil, nil
 		case stateStopping:
-			s.logger.Trace().Msg("Scheduler already stopping, waiting for it to drain")
+			s.trace("Scheduler already stopping, waiting for it to drain")
 			return s.drained, nil
 		default:
-			s.logger.Warn().Int32("state", currentState).Msg("Scheduler cannot stop from current state")
+			s.log(slog.LevelWarn, "Scheduler cannot stop from current state", slog.Int("state", int(currentState)))
 			return nil, fmt.Errorf("scheduler cannot stop from state %d", currentState)
 		}
 	}
 
-	s.logger.Trace().Msg("Stopping scheduler")
+	s.trace("Stopping scheduler")
 
 	if r := s.run.Load(); r != nil {
 		r.cancel()
@@ -1614,7 +1639,7 @@ func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
 	}
 	su := taskValue.(*schedulingUnit)
 
-	s.logger.Trace().Str("task", id).Msg("Removed task from map")
+	s.trace("Removed task from map", slog.String("task", id))
 
 	// The unit's timer, if still pending, fires once and is dropped by the main loop.
 
@@ -1623,7 +1648,7 @@ func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
 		callbackCtx = c
 	}
 	if su.onRemoved != nil {
-		s.logger.Trace().Str("task", id).Msg("Calling removed callback for removed task")
+		s.trace("Calling removed callback for removed task", slog.String("task", id))
 		f := *su.onRemoved
 		go f(callbackCtx)
 	}
@@ -1632,7 +1657,7 @@ func (s *internalScheduler) RemoveTask(ctx context.Context, id string) error {
 		ctx = context.Background()
 	}
 	if err := s.stateStore.Delete(ctx, id); err != nil {
-		s.logger.Error().Err(err).Str("task", id).Msg("Failed to delete task state")
+		s.log(slog.LevelError, "Failed to delete task state", slog.Any("error", err), slog.String("task", id))
 		return fmt.Errorf("crunner: delete state of task %s: %w", id, err)
 	}
 
