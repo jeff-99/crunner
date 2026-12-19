@@ -39,6 +39,13 @@ const LevelTrace = slog.Level(-8)
 
 // WithLogger sets the logger of the scheduler. A nil logger, like no logger at all, discards all output.
 //
+// Info and above report changes of state, so their volume does not depend on how often tasks run: the
+// scheduler starting and stopping, tasks being registered, replaced, removed or completed, a backfill
+// starting and catching up, and a task starting to fail, recovering or being suspended, or starting to be
+// skipped for drift and running again. Warnings and errors mark what needs attention (a task that
+// started failing, a suspension, a panic, a failing schedule or state store). Individual runs, repeated
+// failures and repeated skips log at debug, and the scheduler's internals at LevelTrace.
+//
 // Breaking change: this used to take a zerolog.Logger. Wrap a zerolog logger with an existing
 // slog-to-zerolog handler bridge and pass slog.New(handler). Durations are logged with slog.Duration,
 // not as zerolog's numeric milliseconds.
@@ -583,6 +590,8 @@ type schedulingUnit struct {
 	timer *time.Timer
 
 	backfilling bool
+	// backfillFrom is where the current backfill started; it is only meaningful while backfilling is set.
+	backfillFrom time.Time
 	// consecutiveFailures counts failed runs since the last success; suspended is set when it reaches the
 	// scheduler's limit. Both are owned by the main loop.
 	consecutiveFailures int
@@ -697,8 +706,9 @@ func (s *Scheduler) RegisterTask(task Task, schedule Schedule, options ...Schedu
 
 	// Swap the new unit in atomically; exactly the unit it displaced (if any) is cancelled.
 	id := newSchedulingUnit.ID()
-	if previous, loaded := s.tasks.Swap(id, newSchedulingUnit); loaded {
-		s.trace("Overwriting existing task registration", slog.String("task", id))
+	previous, replaced := s.tasks.Swap(id, newSchedulingUnit)
+	if replaced {
+		s.log(slog.LevelInfo, "Task replaced", slog.String("task", id))
 		// The main loop stops the overwritten unit's timer when it sees the new unit;
 		// a stale timer that fires first is dropped by the main loop's identity check.
 		if existingUnit, ok := previous.(*schedulingUnit); ok && existingUnit.onRemoved != nil {
@@ -712,12 +722,16 @@ func (s *Scheduler) RegisterTask(task Task, schedule Schedule, options ...Schedu
 		}
 	}
 
+	if !replaced {
+		s.log(slog.LevelInfo, "Task registered", slog.String("task", id))
+	}
+
 	// Send the new unit to the main loop for scheduling its *first* run (or rescheduling if Start was already called).
 	// Only send if the scheduler is actually running.
 	if s.state.Load() == stateRunning {
 		select {
 		case <-s.currentCtx().Done():
-			s.log(slog.LevelWarn, "Scheduler context done, cannot schedule newly registered task", slog.String("task", id))
+			s.log(slog.LevelDebug, "Scheduler context done, cannot schedule newly registered task", slog.String("task", id))
 		case s.newTaskCh <- newSchedulingUnit:
 			s.trace("New/overwritten task sent for scheduling", slog.String("task", id))
 		}
@@ -819,12 +833,19 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	var expectedTriggerTime time.Time
 	if isBackfill && !triggerWindowEnd.After(now) {
 		expectedTriggerTime = now
-		su.backfilling = true
+		if !su.backfilling {
+			su.backfilling = true
+			su.backfillFrom = triggerWindowStart
+			s.log(slog.LevelInfo, "Task backfilling", slog.String("task", su.ID()), slog.Time("from", triggerWindowStart))
+		}
 		s.trace("Task is backfilling", slog.String("task", su.ID()), slog.Time("windowStart", triggerWindowStart), slog.Time("windowEnd", triggerWindowEnd))
 	} else {
 		// Drift is measured from the window end, so a run delayed by its own previous run counts as late.
 		expectedTriggerTime = triggerWindowEnd
-		su.backfilling = false
+		if su.backfilling {
+			su.backfilling = false
+			s.log(slog.LevelInfo, "Task caught up", slog.String("task", su.ID()), slog.Time("from", su.backfillFrom), slog.Time("to", triggerWindowStart))
+		}
 	}
 
 	su.meta.TriggerWindowStart = triggerWindowStart
@@ -838,7 +859,7 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	if su.backfilling && fireAfter < 0 {
 		fireAfter = 0
 	} else if !su.backfilling && fireAfter < 0 {
-		s.log(slog.LevelWarn, "Normal task's expected trigger time is in the past. Firing immediately.", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Duration("fireAfter", fireAfter))
+		s.log(slog.LevelDebug, "Normal task's expected trigger time is in the past. Firing immediately.", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Duration("fireAfter", fireAfter))
 		fireAfter = 0
 	} else if fireAfter < 0 {
 		s.log(slog.LevelError, "Unexpected negative fireAfter duration. Setting to 0.", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", expectedTriggerTime), slog.Duration("fireAfter", fireAfter))
@@ -982,7 +1003,12 @@ func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 // asynchronously and the run's window is merged into the next one.
 func (s *Scheduler) skipRun(su *schedulingUnit, now time.Time) {
 	drift := now.Sub(su.meta.ExpectedTriggerTime)
-	s.log(slog.LevelWarn, "Task run skipped due to excessive drift; its window is merged into the next run", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", su.meta.ExpectedTriggerTime), slog.Time("actualTime", now), slog.Duration("drift", drift), slog.Duration("maxDrift", su.options.MaxDrift), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
+	// Only the first skip of a streak is a warning; a task that keeps overrunning would otherwise log every period.
+	level := slog.LevelDebug
+	if su.consecutiveSkips == 0 {
+		level = slog.LevelWarn
+	}
+	s.log(level, "Task run skipped due to excessive drift; its window is merged into the next run", slog.String("task", su.ID()), slog.Time("expectedTriggerTime", su.meta.ExpectedTriggerTime), slog.Time("actualTime", now), slog.Duration("drift", drift), slog.Duration("maxDrift", su.options.MaxDrift), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
 
 	su.consecutiveSkips++
 
@@ -1065,6 +1091,9 @@ func (s *Scheduler) startRun(su *schedulingUnit, now time.Time) {
 	schedCtx := s.currentCtx()
 	ctx, cancel := context.WithCancel(schedCtx)
 
+	if su.consecutiveSkips > 0 {
+		s.log(slog.LevelInfo, "Task runs again after skips", slog.String("task", su.ID()), slog.Int("skipped", su.consecutiveSkips))
+	}
 	su.consecutiveSkips = 0
 	s.running++
 	inv := s.newInvocation(su, now)
@@ -1109,14 +1138,14 @@ func (s *Scheduler) startRun(su *schedulingUnit, now time.Time) {
 		s.tel.endRun(ctx, span, inv, annotations, finished, err, retryAt)
 
 		if retry {
-			s.log(slog.LevelWarn, "Task attempt failed; retrying", slog.Any("error", err), slog.String("task", taskUnit.ID()), slog.Int("attempt", inv.Attempt()), slog.Time("retryAt", retryAt))
+			s.log(slog.LevelDebug, "Task attempt failed; retrying", slog.Any("error", err), slog.String("task", taskUnit.ID()), slog.Int("attempt", inv.Attempt()), slog.Time("retryAt", retryAt))
 		} else if err != nil {
-			attrs := []slog.Attr{slog.Any("error", err), slog.String("task", taskUnit.ID())}
+			// A panic is a bug in the task, so every one is logged with its stack. Other failures are
+			// logged as state changes by applyOutcome.
 			var panicErr *PanicError
 			if errors.As(err, &panicErr) {
-				attrs = append(attrs, slog.String("stack", string(panicErr.Stack)))
+				s.log(slog.LevelError, "Task panicked", slog.Any("error", err), slog.String("task", taskUnit.ID()), slog.String("stack", string(panicErr.Stack)))
 			}
-			s.log(slog.LevelError, "Task execution failed", attrs...)
 			if taskUnit.onError != nil {
 				f := taskUnit.onError
 				f(ctx, inv, err)
@@ -1338,7 +1367,11 @@ func (s *Scheduler) applyOutcome(su *schedulingUnit, start time.Time, err error)
 		su.meta.LastFailure = &now
 		su.meta.Failed++
 		su.meta.LastError = err
+		s.logFailure(su, err)
 		return
+	}
+	if su.consecutiveFailures > 0 {
+		s.log(slog.LevelInfo, "Task recovered", slog.String("task", su.ID()), slog.Int("failures", su.consecutiveFailures))
 	}
 	su.consecutiveFailures = 0
 	// Only a successful run covers its window.
@@ -1347,6 +1380,20 @@ func (s *Scheduler) applyOutcome(su *schedulingUnit, start time.Time, err error)
 	su.meta.LastSuccess = &now
 	su.meta.Succeeded++
 	su.meta.LastError = nil
+}
+
+// logFailure logs a failed invocation as a state change: a warning when the task starts failing, debug while
+// it keeps failing. A panic was already logged as an error where it was recovered.
+func (s *Scheduler) logFailure(su *schedulingUnit, err error) {
+	var panicErr *PanicError
+	if errors.As(err, &panicErr) {
+		return
+	}
+	if su.consecutiveFailures == 1 {
+		s.log(slog.LevelWarn, "Task started failing", slog.Any("error", err), slog.String("task", su.ID()))
+		return
+	}
+	s.log(slog.LevelDebug, "Task failed", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("failures", su.consecutiveFailures))
 }
 
 // advanceAfterFailure suspends the unit, re-runs its backfill window or merges the failed window forward.
@@ -1488,7 +1535,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 			s.trace("Scheduler already running")
 			return fmt.Errorf("scheduler already running")
 		}
-		s.log(slog.LevelWarn, "Scheduler cannot start from current state", slog.Int("state", int(currentState)))
+		s.log(slog.LevelDebug, "Scheduler cannot start from current state", slog.Int("state", int(currentState)))
 		return fmt.Errorf("scheduler cannot start from state %d", currentState)
 	}
 
@@ -1505,7 +1552,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	//nolint:contextcheck
 	go s.mainLoop()
 
+	registered := 0
 	s.tasks.Range(func(key, value interface{}) bool {
+		registered++
 		schedulingUnit := value.(*schedulingUnit)
 		select {
 		case <-runCtx.Done():
@@ -1516,6 +1565,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		}
 		return true
 	})
+	s.log(slog.LevelInfo, "Scheduler started", slog.Int("tasks", registered))
 
 	return nil
 }
@@ -1538,7 +1588,6 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	// stopping state instead of blocking on a slow shutdown.
 	select {
 	case <-drained:
-		s.trace("Scheduler stopped")
 		return nil
 	case <-ctx.Done():
 		s.log(slog.LevelWarn, "Stop gave up waiting for running tasks")
@@ -1561,7 +1610,7 @@ func (s *Scheduler) beginStop() (<-chan struct{}, error) {
 			s.trace("Scheduler already stopping, waiting for it to drain")
 			return s.drained, nil
 		default:
-			s.log(slog.LevelWarn, "Scheduler cannot stop from current state", slog.Int("state", int(currentState)))
+			s.log(slog.LevelDebug, "Scheduler cannot stop from current state", slog.Int("state", int(currentState)))
 			return nil, fmt.Errorf("scheduler cannot stop from state %d", currentState)
 		}
 	}
@@ -1582,6 +1631,7 @@ func (s *Scheduler) beginStop() (<-chan struct{}, error) {
 		s.wg.Wait()
 		// Idle is published before drained closes so a caller released by drained can Start at once.
 		s.state.Store(stateIdle)
+		s.log(slog.LevelInfo, "Scheduler stopped")
 		close(drained)
 	}()
 
@@ -1629,7 +1679,7 @@ func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	}
 	su := taskValue.(*schedulingUnit)
 
-	s.trace("Removed task from map", slog.String("task", id))
+	s.log(slog.LevelInfo, "Task removed", slog.String("task", id))
 
 	// The unit's timer, if still pending, fires once and is dropped by the main loop.
 

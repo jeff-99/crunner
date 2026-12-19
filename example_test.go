@@ -121,5 +121,6 @@ func ExampleWithLogger() {
 		s.Every(time.Minute), s.WithID("report"))
 
 	// Output:
+	// level=INFO msg="Task registered" task=report
 	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report
 }
