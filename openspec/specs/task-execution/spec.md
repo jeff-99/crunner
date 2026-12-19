@@ -93,7 +93,7 @@ A task SHALL NOT run concurrently with itself; the next run is scheduled only af
 - **THEN** no second instance of that task is started while it runs
 
 ### Requirement: Callbacks
-The scheduler SHALL call the task's success callback after a run that returns nil, and its error callback with the error after a run that returns an error or panics. A panicking run SHALL be treated as an errored run whose error is a panic error carrying the panic value and stack trace. It SHALL call the task's skip callback when a run is skipped for drift (see Drift skipping), and the task's removed callback only when the task is removed or replaced.
+The scheduler SHALL call the task's success callback after an invocation whose final attempt returns nil, and its error callback with the error after an invocation whose final attempt returns an error or panics. Callbacks SHALL be invoked once per invocation, at its final outcome, and SHALL NOT be invoked for attempts that are retried (see task-retries). A panicking run SHALL be treated as an errored run whose error is a panic error carrying the panic value and stack trace. It SHALL call the task's skip callback when a run is skipped for drift (see Drift skipping), and the task's removed callback only when the task is removed or replaced.
 
 #### Scenario: Error callback
 - **WHEN** a task returns an error
@@ -106,6 +106,14 @@ The scheduler SHALL call the task's success callback after a run that returns ni
 #### Scenario: Panic reported as error
 - **WHEN** a task panics with value `"boom"`
 - **THEN** the error callback is called with a panic error whose value is `"boom"` and which includes a stack trace, the error count is incremented, and the success callback is not called
+
+#### Scenario: Retried attempts do not call back
+- **WHEN** a task with a retry policy fails its first two attempts for a window and succeeds on the third
+- **THEN** the error callback is not called, the success callback is called once, the success count is incremented by 1 and the error count is unchanged
+
+#### Scenario: Error callback after the last attempt
+- **WHEN** a task with a policy of 2 retries fails all three attempts for a window
+- **THEN** the error callback is called once, with the error of the third attempt, and the error count is incremented by 1
 
 ### Requirement: Task timeout
 Each run SHALL receive a context that is cancelled when the scheduler stops or when the task timeout elapses. The task timeout SHALL be the task's own timeout option if set, otherwise the scheduler-wide task timeout, which defaults to 30 days. A timeout of zero or less SHALL mean the run is only cancelled when the scheduler stops.
@@ -142,7 +150,7 @@ A panic raised by a task function SHALL NOT terminate the process or the schedul
 - **THEN** the panic error passed to the error callback unwraps to that original error
 
 ### Requirement: Failed runs leave their window open
-A run that returns an error, panics or is cancelled SHALL NOT mark its window as covered. For a task that is not backfilling, the next window SHALL start at the failed window's start and end at the first point of the schedule's sequence after the time the failure was handled, so the failed span is merged into the next run as for a drift skip, but without invoking the skip callback. Run counts, the last error and the callbacks SHALL be updated as for any errored run.
+An invocation whose final attempt returns an error, panics or is cancelled SHALL NOT mark its window as covered. For a task that is not backfilling, the next window SHALL start at the failed window's start and end at the first point of the schedule's sequence after the time the final failure was handled, so the failed span is merged into the next run as for a drift skip, but without invoking the skip callback. An attempt that is retried SHALL NOT merge its window; its retry runs the same window. Run counts, the last error and the callbacks SHALL be updated as for any errored run.
 
 #### Scenario: Failed window merged into the next
 - **WHEN** an interval task of 10 seconds fails its run for window [10s, 20s) at 20s
@@ -180,20 +188,24 @@ A run that returns an error, panics or is cancelled SHALL NOT mark its window as
 - **WHEN** a run for window [10s, 20s) with MaxDrift 30 seconds is still executing when Stop is called, returns the context error, and the scheduler is started again at 25s
 - **THEN** the task's next window is [10s, 20s) and, being 5 seconds late within MaxDrift, it runs immediately
 
+#### Scenario: Merge after the last retry
+- **WHEN** an interval task of 10 seconds with MaxDrift 30 seconds and a policy of 1 retry with initial delay 3 seconds fails its attempts for window [10s, 20s) at 20s and at 23s
+- **THEN** its next invocation has window [10s, 30s) and is triggered at 30s
+
 ### Requirement: Failed backfill windows are retried
-When a run of a backfilling task fails, the task SHALL run the same window again, with the same start and end. The retry SHALL become due 500 milliseconds after the failed run returned and SHALL start as soon as the scheduler can run it. Retries SHALL continue until the window succeeds, after which backfilling continues with the next window. The retry delay is fixed and not configurable.
+When an invocation of a backfilling task finally fails, the task SHALL run the same window again, with the same start and end, as a new invocation. The new invocation SHALL become due 500 milliseconds after the final attempt returned and SHALL start as soon as the scheduler can run it. This SHALL continue until the window succeeds, after which backfilling continues with the next window. This delay is fixed and not configurable; a task's retry policy applies within each invocation (see task-retries).
 
 #### Scenario: Backfill run fails
-- **WHEN** a backfilling interval task of 10 seconds with NotBefore 100 seconds in the past fails its run for window [-80s, -70s)
-- **THEN** 500 milliseconds later it runs window [-80s, -70s) again
+- **WHEN** a backfilling interval task of 10 seconds with NotBefore 100 seconds in the past and no retry policy fails its run for window [-80s, -70s)
+- **THEN** 500 milliseconds later it runs window [-80s, -70s) again as a new invocation
 
 #### Scenario: Backfill continues after a successful retry
-- **WHEN** the retried run for window [-80s, -70s) succeeds
+- **WHEN** the re-run for window [-80s, -70s) succeeds
 - **THEN** the task immediately runs window [-70s, -60s) and keeps backfilling
 
 #### Scenario: Retries are not skipped for drift
-- **WHEN** a backfilling task with MaxDrift 1 second fails the same window five times
-- **THEN** each retry runs, about 500 milliseconds apart, and the skip callback is not called
+- **WHEN** a backfilling task with MaxDrift 1 second and no retry policy fails the same window five times
+- **THEN** each re-run runs, about 500 milliseconds apart, and the skip callback is not called
 
 ### Requirement: NotAfter limit
 The scheduler SHALL NOT execute a run whose trigger window ends after the task's NotAfter time. When the next window would end after NotAfter, the task SHALL complete. A window is a single window or a merged one (after a drift skip, a failed run or a long outage); a merged window that ends after NotAfter SHALL NOT be executed, and the part of it before NotAfter SHALL NOT be run separately.

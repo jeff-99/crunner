@@ -94,7 +94,7 @@ The scheduler SHALL return a snapshot of every registered task, ordered by task 
 - **THEN** two task snapshots are returned, carrying the IDs of the two tasks in ascending order
 
 ### Requirement: Registration validation
-RegisterTask SHALL reject, with a non-nil error and without storing or scheduling anything, a nil task, a nil schedule, an interval schedule with a non-positive interval, a cron schedule that was not built by the cron constructor, a negative MaxDrift, a NotAfter that is not after NotBefore, backfill without NotBefore, a maximum number of runs of zero or less, and a nil callback function. A problem with a single scheduling option SHALL be detected by that option when RegisterTask applies it. The error SHALL match an exported sentinel error via errors.Is, and all detected problems, from options and from checks that combine options or concern the schedule, SHALL be reported together. A rejected registration SHALL leave an existing task with the same ID untouched.
+RegisterTask SHALL reject, with a non-nil error and without storing or scheduling anything, a nil task, a nil schedule, an interval schedule with a non-positive interval, a cron schedule that was not built by the cron constructor, a negative MaxDrift, a NotAfter that is not after NotBefore, backfill without NotBefore, a maximum number of runs of zero or less, a nil callback function, and an invalid retry policy. A retry policy SHALL be invalid when its maximum number of retries is less than 1, its initial delay is not greater than 0, its multiplier is negative or greater than 0 and less than 1, its maximum delay is negative, or its initial delay is not less than the task's MaxDrift. A problem with a single scheduling option SHALL be detected by that option when RegisterTask applies it. The error SHALL match an exported sentinel error via errors.Is, and all detected problems, from options and from checks that combine options or concern the schedule, SHALL be reported together. A rejected registration SHALL leave an existing task with the same ID untouched.
 
 #### Scenario: Nil task
 - **WHEN** RegisterTask is called with a nil task
@@ -135,6 +135,18 @@ RegisterTask SHALL reject, with a non-nil error and without storing or schedulin
 #### Scenario: Omitted callback
 - **WHEN** RegisterTask is called without any callback option
 - **THEN** registration succeeds
+
+#### Scenario: Retry delay does not fit MaxDrift
+- **WHEN** RegisterTask is called with MaxDrift 30 seconds and a retry policy with initial delay 30 seconds
+- **THEN** an error matching ErrInvalidOption is returned and no task is stored
+
+#### Scenario: Retry delay fits MaxDrift
+- **WHEN** RegisterTask is called with MaxDrift 30 seconds and a retry policy with 3 retries and initial delay 29 seconds
+- **THEN** registration succeeds
+
+#### Scenario: Invalid retry policy fields
+- **WHEN** RegisterTask is called with a retry policy with 0 retries, with an initial delay of 0, with a multiplier of 0.5, or with a negative maximum delay
+- **THEN** each registration returns an error matching ErrInvalidOption
 
 #### Scenario: Multiple problems
 - **WHEN** RegisterTask is called with a nil task and a negative MaxDrift
