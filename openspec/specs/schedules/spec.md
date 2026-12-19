@@ -22,7 +22,7 @@ The library SHALL accept any schedule that, given a scheduling start time and an
 - **THEN** the reference time passed to the schedule is T
 
 ### Requirement: Interval schedule
-The library SHALL provide an interval schedule whose next run is the reference time plus the interval, or the scheduling start plus the interval when there is no reference time.
+The library SHALL provide an interval schedule, constructed with `Every(interval)` and returned as the concrete `IntervalSchedule` type with the interval as an exported field, whose next run is the reference time plus the interval, or the scheduling start plus the interval when there is no reference time.
 
 #### Scenario: First interval run
 - **WHEN** an interval task has not run yet
@@ -32,27 +32,43 @@ The library SHALL provide an interval schedule whose next run is the reference t
 - **WHEN** an interval task has a previous window
 - **THEN** its next run is that window's end plus the interval, regardless of when the previous run started
 
+#### Scenario: Constructor returns a concrete schedule
+- **WHEN** `Every(10 * time.Second)` is called
+- **THEN** the result is an `IntervalSchedule` whose `Interval` is 10 seconds, and it can be passed wherever a `Schedule` is accepted
+
+#### Scenario: Changing the caller's copy after registration
+- **WHEN** a task is registered with an interval schedule of 10 seconds and the caller then sets that value's interval to 1 second
+- **THEN** the task keeps running every 10 seconds
+
 ### Requirement: Cron schedule
-The library SHALL provide a cron schedule built from a standard 5-field cron expression or, optionally, a 6-field expression with seconds, including `@` descriptors, evaluated in a given time zone. When no time zone is given (nil), the local time zone SHALL be used. Every next-run computation, including the first run of a task, SHALL evaluate the expression in that time zone. A `CRON_TZ=` or `TZ=` prefix in the expression SHALL take precedence over the given time zone.
+The library SHALL provide a cron schedule, constructed with `Cron(spec, options...)` and returned as the concrete `CronSchedule` type or an error. It is built from a standard 5-field cron expression or, with the seconds option, a 6-field expression with seconds, including `@` descriptors, and is evaluated in the time zone given by the location option. The schedule SHALL expose the expression, the location and the seconds setting it was built from as exported fields. When no location option is given, or it is nil, the local time zone SHALL be used. Every next-run computation, including the first run of a task, SHALL evaluate the expression in that time zone. A `CRON_TZ=` or `TZ=` prefix in the expression SHALL set the time zone when no location option is given. A prefix combined with a location option SHALL be rejected with an error.
 
 #### Scenario: Valid expression
 - **WHEN** a cron schedule is created from `*/5 * * * *`
 - **THEN** the task runs at every minute divisible by five
 
 #### Scenario: Seconds field
-- **WHEN** a cron schedule is created with seconds enabled from `* * * * * *`
+- **WHEN** a cron schedule is created with the seconds option from `* * * * * *`
 - **THEN** the task runs every second
 
 #### Scenario: Invalid expression
 - **WHEN** a cron schedule is created from an invalid expression
 - **THEN** an error is returned
 
+#### Scenario: Six fields without seconds option
+- **WHEN** a cron schedule is created from `* * * * * *` without the seconds option
+- **THEN** an error is returned
+
+#### Scenario: Fields can be read back
+- **WHEN** a cron schedule is created from `0 9 * * *` with location `America/New_York` and the seconds option
+- **THEN** its exported fields report the expression `0 9 * * *`, the location `America/New_York` and seconds enabled
+
 #### Scenario: Nil time zone
-- **WHEN** a cron schedule is created with a nil time zone and its next run is computed with and without a last run time
+- **WHEN** a cron schedule is created without a location option, or with a nil location, and its next run is computed with and without a last run time
 - **THEN** no panic occurs and the next run is computed in the local time zone
 
 #### Scenario: First run honours the time zone
-- **WHEN** a cron schedule `0 9 * * *` is created with time zone `America/New_York` and its first next run is computed from 2026-01-01T12:00:00Z
+- **WHEN** a cron schedule `0 9 * * *` is created with location `America/New_York` and its first next run is computed from 2026-01-01T12:00:00Z
 - **THEN** the next run is 2026-01-01T09:00:00 America/New_York (14:00:00Z)
 
 #### Scenario: Later runs honour the time zone
@@ -60,8 +76,12 @@ The library SHALL provide a cron schedule built from a standard 5-field cron exp
 - **THEN** the next run is 2026-01-02T09:00:00 America/New_York
 
 #### Scenario: Prefix overrides the time zone
-- **WHEN** a cron schedule is created from `CRON_TZ=Asia/Tokyo 0 9 * * *` with time zone `America/New_York`
+- **WHEN** a cron schedule is created from `CRON_TZ=Asia/Tokyo 0 9 * * *` without a location option
 - **THEN** runs occur at 09:00 Asia/Tokyo
+
+#### Scenario: Prefix and location option conflict
+- **WHEN** a cron schedule is created from `CRON_TZ=Asia/Tokyo 0 9 * * *` with location `America/New_York`
+- **THEN** an error is returned and no schedule is created
 
 ### Requirement: Schedule computation timeout
 Each call that computes a task's next run time SHALL receive a context that is cancelled when the scheduler stops or after the scheduler's schedule timeout, which defaults to 1 minute. A schedule timeout of zero or less SHALL mean the context is only cancelled when the scheduler stops.
@@ -75,7 +95,7 @@ Each call that computes a task's next run time SHALL receive a context that is c
 - **THEN** the error is logged and the task is not scheduled again
 
 ### Requirement: One-time schedule
-The library SHALL provide a one-time schedule that triggers a task exactly once at a given time. It SHALL return that time when asked for a run after no reference time or after a reference time before it, and SHALL report that it has no further runs when the reference time is not before it. A zero time SHALL be rejected at registration.
+The library SHALL provide a one-time schedule, constructed with `At(t)` and returned as the concrete `OnceSchedule` type with the time as an exported field, that triggers a task exactly once at a given time. It SHALL return that time when asked for a run after no reference time or after a reference time before it, and SHALL report that it has no further runs when the reference time is not before it. A zero time SHALL be rejected at registration.
 
 #### Scenario: Future time
 - **WHEN** a task is registered with a one-time schedule for a time 10 seconds in the future
