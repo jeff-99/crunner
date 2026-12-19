@@ -7,11 +7,11 @@ Defines how a scheduler instance is created, started and stopped, and how schedu
 ## Requirements
 
 ### Requirement: Scheduler construction
-The library SHALL provide a constructor that returns an idle scheduler, configurable through functional options for the logger, the task summary interval, the task timeout, the schedule timeout, the internal queue size and the maximum number of concurrent runs.
+The library SHALL provide a constructor that returns an idle scheduler, configurable through functional options for the logger, the task timeout, the schedule timeout, the internal queue size and the maximum number of concurrent runs. The logger option SHALL accept a standard-library structured logger (`*slog.Logger`); when no logger or a nil logger is given, the scheduler SHALL discard all log output.
 
 #### Scenario: Default construction
 - **WHEN** a scheduler is created without options
-- **THEN** it is idle, logs nothing, and uses a task summary interval of 30 seconds, a task timeout of 30 days, a schedule timeout of 1 minute, a queue size of 100 and no limit on concurrent runs
+- **THEN** it is idle, logs nothing, and uses a task timeout of 30 days, a schedule timeout of 1 minute, a queue size of 100 and no limit on concurrent runs
 
 #### Scenario: Queue size clamped
 - **WHEN** a scheduler is created with a queue size below 1
@@ -20,6 +20,22 @@ The library SHALL provide a constructor that returns an idle scheduler, configur
 #### Scenario: Negative concurrent-run limit
 - **WHEN** a scheduler is created with a maximum number of concurrent runs below 0
 - **THEN** the scheduler uses no limit on concurrent runs
+
+#### Scenario: Custom structured logger
+- **WHEN** a scheduler is created with a `*slog.Logger` whose handler records entries and a task runs
+- **THEN** the handler receives structured records carrying the task ID as an attribute
+
+#### Scenario: Nil logger
+- **WHEN** a scheduler is created with a nil `*slog.Logger`
+- **THEN** it behaves as if no logger was given and logs nothing
+
+#### Scenario: No periodic output
+- **WHEN** a scheduler with a handler at info level is started, a task is registered that runs every 250 ms successfully for one minute, and the scheduler is stopped
+- **THEN** the handler receives exactly three records at info level or above: the scheduler start, the task registration and the scheduler stop
+
+#### Scenario: A failing task logs its state changes, not every run
+- **WHEN** a scheduler with a handler at info level runs a task every 250 ms whose first 5 runs fail and whose later runs succeed
+- **THEN** the handler receives one warn record when the task starts failing and one info record when it recovers, and no record for each failed run
 
 ### Requirement: Starting the scheduler
 Starting an idle scheduler SHALL derive a scheduler context from the given context and schedule every task registered so far.
@@ -67,13 +83,6 @@ Stopping a running scheduler SHALL cancel the scheduler context, stop all pendin
 - **WHEN** Stop is called
 - **THEN** the queued run is not executed, none of its callbacks is called, and after the next Start its window is covered by a later run according to the drift rules
 
-### Requirement: Periodic task summaries
-While running, the scheduler SHALL periodically log, at info level, a summary per task that ran since the previous summary, with run, success and error counts.
-
-#### Scenario: Summary only for active tasks
-- **WHEN** the summary interval elapses and a task has not run since the last summary
-- **THEN** no summary is logged for that task
-
 ### Requirement: Concurrency safety
 All exported scheduler methods SHALL be safe to call concurrently with each other and with running tasks, including Start and Stop themselves, and the scheduler SHALL NOT perform unsynchronised concurrent access to per-task state such as timers and trigger metadata, or to its own lifecycle state such as the scheduler context.
 
@@ -92,3 +101,14 @@ All exported scheduler methods SHALL be safe to call concurrently with each othe
 #### Scenario: Concurrent Start, Stop, registration and removal
 - **WHEN** Start and Stop are called repeatedly from several goroutines while other goroutines register and remove tasks, with the race detector enabled
 - **THEN** no data race is reported, calls that do not apply to the current state return their usual error or no-op, and a final Stop leaves the scheduler idle
+
+### Requirement: Trace log level
+The library SHALL export a `LevelTrace` log level equal to `slog.Level(-8)` and SHALL log its most verbose internal scheduling messages at that level, below debug.
+
+#### Scenario: Trace messages hidden at debug level
+- **WHEN** the configured handler's minimum level is debug and a task is scheduled and run
+- **THEN** no records at `LevelTrace` are emitted
+
+#### Scenario: Trace messages visible at trace level
+- **WHEN** the configured handler's minimum level is `LevelTrace` and a task is scheduled and run
+- **THEN** records at `LevelTrace` describing scheduling steps are emitted
