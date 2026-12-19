@@ -50,8 +50,8 @@ The scheduler SHALL record a counter of finished invocations with the task ID an
 - **WHEN** a task fails two attempts of one invocation and succeeds on the third
 - **THEN** the retry counter for that task increases by 2, the run counter increases by 1 for outcome `success` only, the duration histogram records three values and the drift histogram records one
 
-### Requirement: Significant events are emitted as log records
-The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog output, for an invocation that finally failed or panicked (severity error), a failed attempt that is retried (warn), a run skipped for drift (warn), a task suspended after too many failures (error), a schedule that failed to compute its next run (error) and each periodic task summary (info). Records SHALL carry the task ID and, for run events, the invocation ID, the attempt number and the attempt's trace context.
+### Requirement: Significant events are emitted as OpenTelemetry log records
+The scheduler SHALL emit an OpenTelemetry log record, in addition to its output on the `*slog.Logger` set with `WithLogger`, for an invocation that finally failed or panicked (severity error), a failed attempt that is retried (warn), a run skipped for drift (warn), a task suspended after too many failures (error) and a schedule that failed to compute its next run (error). It SHALL NOT emit periodic summary records. Records SHALL carry the task ID and, for run events, the invocation ID, the attempt number and the attempt's trace context.
 
 #### Scenario: Failed run log
 - **WHEN** a task run returns an error and is not retried
@@ -69,6 +69,10 @@ The scheduler SHALL emit an OpenTelemetry log record, in addition to its zerolog
 - **WHEN** a task is suspended after too many consecutive failures
 - **THEN** an error-severity record is emitted with the task ID, the consecutive failure count and the last error
 
-#### Scenario: zerolog unchanged
+#### Scenario: No summary records
+- **WHEN** a task runs successfully several times over more than a minute
+- **THEN** no info-severity log record is emitted for it
+
+#### Scenario: Application logger unchanged
 - **WHEN** a logger provider is supplied
-- **THEN** the zerolog logger set with WithLogger still receives the same lines as without it
+- **THEN** the `*slog.Logger` set with `WithLogger` still receives the same records (level, message and attributes) as without it
