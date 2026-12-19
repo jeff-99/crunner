@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -13,7 +14,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -389,7 +389,7 @@ func (failingSchedule) Next(ctx context.Context, start time.Time, last *time.Tim
 func TestLogRecordsForSignificantEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newOtel()
-		sch := start(t, h.options(s.WithMaxConsecutiveFailures(1), s.WithSummaryInterval(time.Second))...)
+		sch := start(t, h.options(s.WithMaxConsecutiveFailures(1))...)
 		mustRegister(t, sch, failTask(newWindowLog()), every(10*time.Second), s.WithID("bad"))
 		mustRegister(t, sch, okTask(newWindowLog()), every(3*time.Second), s.WithID("good"))
 		mustRegister(t, sch, okTask(newWindowLog()), failingSchedule{}, s.WithID("broken"))
@@ -433,9 +433,9 @@ func TestLogRecordsForSignificantEvents(t *testing.T) {
 			assert.Equal(t, "broken", attrMap(broken.Attributes)["crunner.task.id"])
 		}
 
-		summary, ok := bySeverityAndBody["INFO|Task summary"]
-		if assert.True(t, ok) {
-			assert.NotEmpty(t, attrMap(summary.Attributes)["crunner.task.id"])
+		for _, r := range h.logRecords() {
+			assert.NotEqual(t, "Task summary", r.Body.Emit(), "no periodic summary records")
+			assert.NotEqual(t, log.SeverityInfo, r.Severity, "no info-severity records")
 		}
 		for scope := range h.logs.Result() {
 			assert.Equal(t, scopeName, scope.Name)
@@ -462,7 +462,7 @@ func (l *lockedBuffer) String() string {
 	return l.buf.String()
 }
 
-func zerologMessages(t *testing.T, buf *lockedBuffer) []string {
+func logMessages(t *testing.T, buf *lockedBuffer) []string {
 	var msgs []string
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
 		if line == "" {
@@ -470,7 +470,8 @@ func zerologMessages(t *testing.T, buf *lockedBuffer) []string {
 		}
 		var m map[string]any
 		assert.NoError(t, json.Unmarshal([]byte(line), &m))
-		msgs = append(msgs, m["level"].(string)+"|"+m["message"].(string))
+		task, _ := m["task"].(string)
+		msgs = append(msgs, m["level"].(string)+"|"+m["msg"].(string)+"|"+task)
 	}
 	sort.Strings(msgs)
 	return msgs
@@ -481,7 +482,7 @@ func TestTelemetryDoesNotChangeBehaviour(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var buf lockedBuffer
 			w := newWindowLog()
-			opts := []s.SchedulerOption{s.WithLogger(zerolog.New(&buf).Level(zerolog.TraceLevel)), s.WithMaxConcurrentRuns(1)}
+			opts := []s.SchedulerOption{s.WithLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: s.LevelTrace}))), s.WithMaxConcurrentRuns(1)}
 			if withProviders {
 				opts = append(opts, newOtel().options()...)
 			}
@@ -497,14 +498,14 @@ func TestTelemetryDoesNotChangeBehaviour(t *testing.T) {
 			time.Sleep(45 * time.Second)
 			synctest.Wait()
 			assert.NoError(t, sch.Stop(context.Background()))
-			runs, logs = w.runs(), zerologMessages(t, &buf)
+			runs, logs = w.runs(), logMessages(t, &buf)
 		})
 		return
 	}
 	plainRuns, plainLogs := run(false)
 	otelRuns, otelLogs := run(true)
 	assert.Equal(t, plainRuns, otelRuns)
-	assert.Equal(t, plainLogs, otelLogs, "zerolog output is unchanged")
+	assert.Equal(t, plainLogs, otelLogs, "application log records are unchanged")
 	assert.NotEmpty(t, plainRuns)
 }
 

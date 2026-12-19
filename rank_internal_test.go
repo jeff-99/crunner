@@ -10,7 +10,7 @@ import (
 func rankUnit(prio, skips int, expected time.Time, maxDrift time.Duration, seq uint64) *schedulingUnit {
 	return &schedulingUnit{
 		meta:             &unitMeta{ExpectedTriggerTime: expected},
-		options:          SchedulingOptions{Priority: prio, MaxDrift: maxDrift},
+		options:          schedulingOptions{Priority: prio, MaxDrift: maxDrift},
 		consecutiveSkips: skips,
 		seq:              seq,
 	}

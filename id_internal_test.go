@@ -10,10 +10,10 @@ import (
 )
 
 func TestDefaultOptionsHaveNoID(t *testing.T) {
-	assert.Empty(t, WithDefaultOptions().ID)
+	assert.Empty(t, defaultSchedulingOptions().ID)
 }
 
-func storedKeys(s *internalScheduler) []string {
+func storedKeys(s *Scheduler) []string {
 	var keys []string
 	s.tasks.Range(func(k, _ any) bool {
 		keys = append(keys, k.(string))
@@ -28,8 +28,8 @@ func TestGeneratedIDIsStable(t *testing.T) {
 		"empty ID":     {WithID("")},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := New().(*internalScheduler)
-			assert.NoError(t, s.RegisterTask(func(context.Context, *Invocation) error { return nil }, WithIntervalSchedule(time.Second), opts...))
+			s := New()
+			assert.NoError(t, s.RegisterTask(func(context.Context, *Invocation) error { return nil }, Every(time.Second), opts...))
 
 			keys := storedKeys(s)
 			if assert.Len(t, keys, 1) {

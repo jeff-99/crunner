@@ -63,7 +63,7 @@ func main() {
 				log.Printf("%s: done", name)
 				return nil
 			},
-			crunner.WithIntervalSchedule(every),
+			crunner.Every(every),
 			crunner.WithID(name),
 			crunner.WithMaxDrift(time.Duration(int(every) / 2)),
 		)

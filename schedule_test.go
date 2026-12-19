@@ -13,7 +13,7 @@ import (
 )
 
 func TestCronScheduleEverySecondWithLastRun(t *testing.T) {
-	schedule, err := s.WithCronSchedule("* * * * * *", time.UTC, true)
+	schedule, err := s.Cron("* * * * * *", s.WithLocation(time.UTC), s.WithSeconds())
 	assert.NoError(t, err)
 
 	now := time.Now().UTC()
@@ -26,7 +26,7 @@ func TestCronScheduleEverySecondWithLastRun(t *testing.T) {
 }
 
 func TestCronScheduleEverySecond(t *testing.T) {
-	schedule, err := s.WithCronSchedule("* * * * * *", time.UTC, true)
+	schedule, err := s.Cron("* * * * * *", s.WithLocation(time.UTC), s.WithSeconds())
 	assert.NoError(t, err)
 
 	now := time.Now().UTC()
@@ -45,7 +45,7 @@ func mustLocation(t *testing.T, name string) *time.Location {
 }
 
 func TestCronScheduleNilLocationDefaultsToLocal(t *testing.T) {
-	schedule, err := s.WithCronSchedule("0 9 * * *", nil, false)
+	schedule, err := s.Cron("0 9 * * *")
 	assert.NoError(t, err)
 	assert.Same(t, time.Local, schedule.Location)
 
@@ -61,7 +61,7 @@ func TestCronScheduleNilLocationDefaultsToLocal(t *testing.T) {
 
 func TestCronScheduleFirstRunHonoursLocation(t *testing.T) {
 	ny := mustLocation(t, "America/New_York")
-	schedule, err := s.WithCronSchedule("0 9 * * *", ny, false)
+	schedule, err := s.Cron("0 9 * * *", s.WithLocation(ny))
 	assert.NoError(t, err)
 
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -74,7 +74,7 @@ func TestCronScheduleFirstRunHonoursLocation(t *testing.T) {
 
 func TestCronScheduleLaterRunHonoursLocation(t *testing.T) {
 	ny := mustLocation(t, "America/New_York")
-	schedule, err := s.WithCronSchedule("0 9 * * *", ny, false)
+	schedule, err := s.Cron("0 9 * * *", s.WithLocation(ny))
 	assert.NoError(t, err)
 
 	now := time.Date(2026, 1, 1, 15, 0, 0, 0, time.UTC)
@@ -85,10 +85,16 @@ func TestCronScheduleLaterRunHonoursLocation(t *testing.T) {
 	assert.True(t, time.Date(2026, 1, 2, 14, 0, 0, 0, time.UTC).Equal(next), "got %s", next)
 }
 
-func TestCronScheduleTZPrefixOverridesLocation(t *testing.T) {
-	ny := mustLocation(t, "America/New_York")
-	schedule, err := s.WithCronSchedule("CRON_TZ=Asia/Tokyo 0 9 * * *", ny, false)
+func TestCronScheduleNilLocationOptionDefaultsToLocal(t *testing.T) {
+	schedule, err := s.Cron("0 9 * * *", s.WithLocation(nil))
 	assert.NoError(t, err)
+	assert.Same(t, time.Local, schedule.Location)
+}
+
+func TestCronScheduleTZPrefixOverridesLocation(t *testing.T) {
+	schedule, err := s.Cron("CRON_TZ=Asia/Tokyo 0 9 * * *")
+	assert.NoError(t, err)
+	assert.Equal(t, "Asia/Tokyo", schedule.Location.String())
 
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	next, err := schedule.Next(context.Background(), now, nil)
@@ -98,11 +104,80 @@ func TestCronScheduleTZPrefixOverridesLocation(t *testing.T) {
 	assert.True(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC).Equal(next), "got %s", next)
 }
 
+func TestCronScheduleTZPrefixConflictsWithLocation(t *testing.T) {
+	ny := mustLocation(t, "America/New_York")
+	for _, spec := range []string{"CRON_TZ=Asia/Tokyo 0 9 * * *", "TZ=Asia/Tokyo 0 9 * * *"} {
+		_, err := s.Cron(spec, s.WithLocation(ny))
+		assert.Error(t, err, spec)
+		_, err = s.Cron(spec, s.WithLocation(nil))
+		assert.Error(t, err, "%s with a nil location", spec)
+	}
+}
+
+func TestCronScheduleSixFieldsNeedSeconds(t *testing.T) {
+	_, err := s.Cron("* * * * * *")
+	assert.Error(t, err)
+}
+
+func TestCronScheduleInvalidExpression(t *testing.T) {
+	_, err := s.Cron("not a cron spec")
+	assert.Error(t, err)
+}
+
+func TestCronScheduleFieldsReadBack(t *testing.T) {
+	ny := mustLocation(t, "America/New_York")
+	schedule, err := s.Cron("0 9 * * * *", s.WithLocation(ny), s.WithSeconds())
+	assert.NoError(t, err)
+	assert.Equal(t, "0 9 * * * *", schedule.Spec)
+	assert.Same(t, ny, schedule.Location)
+	assert.True(t, schedule.Seconds)
+}
+
+func TestScheduleConstructorsReturnConcreteTypes(t *testing.T) {
+	interval := s.Every(10 * time.Second)
+	assert.Equal(t, 10*time.Second, interval.Interval)
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	assert.Equal(t, at, s.At(at).At)
+
+	var _ s.Schedule = interval
+	var _ s.Schedule = s.At(at)
+	var _ s.Schedule = s.CronSchedule{}
+}
+
+func TestIntervalScheduleCopyIsIndependentOfTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWindowLog()
+		sch := start(t)
+		schedule := s.Every(10 * time.Second)
+		mustRegister(t, sch, okTask(w), schedule, s.WithID("copy"))
+		schedule.Interval = time.Second
+
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+		assert.Len(t, w.runs(), 3)
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
+func TestZeroCronScheduleIsRejected(t *testing.T) {
+	sch := s.New()
+	err := sch.RegisterTask(func(context.Context, *s.Invocation) error { return nil }, s.CronSchedule{Spec: "* * * * *"})
+	assert.ErrorIs(t, err, s.ErrInvalidSchedule)
+	assert.Empty(t, sch.ScheduledTasks())
+}
+
+func TestZeroCronScheduleNextReturnsError(t *testing.T) {
+	assert.NotPanics(t, func() {
+		_, err := s.CronSchedule{}.Next(context.Background(), time.Now(), nil)
+		assert.Error(t, err)
+	})
+}
+
 func TestCronTaskFirstTriggerWindowHonoursLocation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ny := mustLocation(t, "America/New_York")
-		schedule, err := s.WithCronSchedule("0 9 * * *", ny, false)
+		schedule, err := s.Cron("0 9 * * *", s.WithLocation(ny))
 		assert.NoError(t, err)
 
 		start := time.Now() // synctest epoch: 2000-01-01T00:00:00Z

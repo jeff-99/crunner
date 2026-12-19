@@ -2,6 +2,7 @@ package crunner
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"time"
 )
@@ -48,9 +49,31 @@ func (p RetryPolicy) delay(n int) time.Duration {
 // next one. Success and error callbacks, counts and suspension see only the invocation's final outcome.
 // A policy that is invalid, or whose InitialDelay is not less than MaxDrift, is rejected at registration.
 func WithRetry(p RetryPolicy) SchedulingOption {
-	return func(o *SchedulingOptions) {
+	return func(o *schedulingOptions) error {
+		if err := p.validate(); err != nil {
+			return err
+		}
 		o.Retry = &p
+		return nil
 	}
+}
+
+// validate checks the policy's own fields; the check against MaxDrift is made at registration.
+func (p RetryPolicy) validate() error {
+	var errs []error
+	if p.MaxRetries < 1 {
+		errs = append(errs, fmt.Errorf("retry maxRetries must be >= 1, got %d", p.MaxRetries))
+	}
+	if p.InitialDelay <= 0 {
+		errs = append(errs, fmt.Errorf("retry initialDelay must be > 0, got %s", p.InitialDelay))
+	}
+	if p.Multiplier < 0 || (p.Multiplier > 0 && p.Multiplier < 1) {
+		errs = append(errs, fmt.Errorf("retry multiplier must be 0 or >= 1, got %v", p.Multiplier))
+	}
+	if p.MaxDelay < 0 {
+		errs = append(errs, fmt.Errorf("retry maxDelay must be >= 0, got %s", p.MaxDelay))
+	}
+	return errors.Join(errs...)
 }
 
 type permanentError struct{ err error }

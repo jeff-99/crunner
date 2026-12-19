@@ -121,7 +121,7 @@ func TestCaughtUpTaskIsSuspended(t *testing.T) {
 		assert.Equal(t, []windowRun{{0, sec(10), sec(10)}, {0, sec(20), sec(20)}, {0, sec(30), sec(30)}}, w.runs())
 		info, _ := sch.Task("t")
 		assert.True(t, info.Suspended)
-		assert.Equal(t, 3, info.ErrorCount)
+		assert.Equal(t, 3, info.Failed)
 		assert.EqualError(t, info.LastError, "boom")
 		assert.True(t, info.NextRunTime.IsZero())
 		assert.False(t, info.Running)

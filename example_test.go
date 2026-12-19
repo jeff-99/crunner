@@ -3,6 +3,8 @@ package crunner_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -18,8 +20,8 @@ func ExampleScheduler_ScheduledTasks() {
 	scheduler := s.New()
 	task := func(ctx context.Context, inv *s.Invocation) error { return nil }
 
-	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Minute), s.WithID("report"))
-	_ = scheduler.RegisterTask(task, s.WithIntervalSchedule(time.Hour), s.WithID("cleanup"))
+	_ = scheduler.RegisterTask(task, s.Every(time.Minute), s.WithID("report"))
+	_ = scheduler.RegisterTask(task, s.Every(time.Hour), s.WithID("cleanup"))
 
 	for _, info := range scheduler.ScheduledTasks() {
 		fmt.Println(info.ID, info.Count, info.Running)
@@ -54,7 +56,7 @@ func ExampleWithStateStore() {
 		}
 		fmt.Println("first: window", window(inv))
 		return nil
-	}, s.WithIntervalSchedule(time.Hour), options...)
+	}, s.Every(time.Hour), options...)
 	<-reached
 	_ = first.Stop(context.Background())
 
@@ -68,7 +70,7 @@ func ExampleWithStateStore() {
 			close(resumed)
 		})
 		return nil
-	}, s.WithIntervalSchedule(time.Hour), options...)
+	}, s.Every(time.Hour), options...)
 	<-resumed
 	_ = second.Stop(context.Background())
 
@@ -91,10 +93,34 @@ func ExampleWithTracerProvider() {
 	)
 	_ = scheduler.Start(context.Background())
 	_ = scheduler.RegisterTask(s.SimpleTask(func(ctx context.Context) error { return nil }),
-		s.WithIntervalSchedule(time.Minute), s.WithID("report"))
+		s.Every(time.Minute), s.WithID("report"))
 	_ = scheduler.Stop(context.Background())
 	fmt.Println("telemetry configured")
 
 	// Output:
 	// telemetry configured
+}
+
+// The scheduler logs through a standard-library *slog.Logger and discards all output by default. Its most
+// verbose messages use LevelTrace, which sits below debug, so set it as the handler's minimum level to see them.
+func ExampleWithLogger() {
+	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: s.LevelTrace,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.LevelKey && a.Value.Any().(slog.Level) == s.LevelTrace {
+				a.Value = slog.StringValue("TRACE")
+			}
+			if a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})
+	scheduler := s.New(s.WithLogger(slog.New(handler)))
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error { return nil },
+		s.Every(time.Minute), s.WithID("report"))
+
+	// Output:
+	// level=INFO msg="Task registered" task=report
+	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report
 }

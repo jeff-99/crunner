@@ -3,6 +3,7 @@ package crunner
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -20,7 +21,7 @@ const instrumentationName = "github.com/jeff-99/crunner"
 // WithTracerProvider sets the OpenTelemetry tracer provider used for run spans (default: the global one).
 // crunner only uses the OpenTelemetry API: it never creates, configures, flushes or shuts down a provider.
 func WithTracerProvider(tp trace.TracerProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if tp != nil {
 			o.tracerProvider = tp
 		}
@@ -29,7 +30,7 @@ func WithTracerProvider(tp trace.TracerProvider) SchedulerOption {
 
 // WithMeterProvider sets the OpenTelemetry meter provider used for metrics (default: the global one).
 func WithMeterProvider(mp metric.MeterProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if mp != nil {
 			o.meterProvider = mp
 		}
@@ -37,9 +38,9 @@ func WithMeterProvider(mp metric.MeterProvider) SchedulerOption {
 }
 
 // WithLoggerProvider sets the OpenTelemetry logger provider used for log records of significant scheduler
-// events (default: the global one). The zerolog logger set with WithLogger is unaffected.
+// events (default: the global one). The slog logger set with WithLogger is unaffected.
 func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
-	return func(o *internalScheduler) {
+	return func(o *Scheduler) {
 		if lp != nil {
 			o.loggerProvider = lp
 		}
@@ -52,8 +53,8 @@ func WithLoggerProvider(lp log.LoggerProvider) SchedulerOption {
 // Signals: a span "crunner.run" per executed attempt; counters crunner.task.runs (per invocation),
 // crunner.task.retries and crunner.task.skips;
 // histograms crunner.task.run.duration and crunner.task.run.drift (seconds); gauges crunner.tasks.registered,
-// crunner.runs.active and crunner.runs.queued; and log records for failed runs, skips, suspensions,
-// schedule failures and task summaries. The task ID is a metric attribute: hosts that register unbounded
+// crunner.runs.active and crunner.runs.queued; and log records for failed runs, skips, suspensions and
+// schedule failures. The task ID is a metric attribute: hosts that register unbounded
 // numbers of tasks should drop it with a metric view. Tags and annotations go on spans only.
 type telemetry struct {
 	tracer trace.Tracer
@@ -105,7 +106,7 @@ func newTelemetry(tp trace.TracerProvider, mp metric.MeterProvider, lp log.Logge
 // observe registers the gauge callback, which reads the scheduler's task snapshots at collection time.
 // It is registered on Start and unregistered on Stop, so a stopped scheduler is not kept alive by a
 // long-lived meter provider.
-func (t *telemetry) observe(s *internalScheduler) {
+func (t *telemetry) observe(s *Scheduler) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.registration != nil {
@@ -128,7 +129,7 @@ func (t *telemetry) observe(s *internalScheduler) {
 		return nil
 	}, t.registered, t.active, t.queued)
 	if err != nil {
-		s.logger.Warn().Err(err).Msg("Failed to register OpenTelemetry gauge callback")
+		s.log(slog.LevelWarn, "Failed to register OpenTelemetry gauge callback", slog.Any("error", err))
 		return
 	}
 	t.registration = reg
@@ -242,12 +243,6 @@ func (t *telemetry) recordSuspension(ctx context.Context, inv *Invocation, failu
 func (t *telemetry) recordScheduleFailure(ctx context.Context, taskID string, err error) {
 	t.emit(ctx, log.SeverityError, "Failed to get next run time from schedule",
 		attribute.String("crunner.task.id", taskID), attribute.String("exception.message", err.Error()))
-}
-
-func (t *telemetry) recordSummary(ctx context.Context, taskID string, runs, success, errs int) {
-	t.emit(ctx, log.SeverityInfo, "Task summary",
-		attribute.String("crunner.task.id", taskID),
-		attribute.Int("crunner.runs", runs), attribute.Int("crunner.runs.success", success), attribute.Int("crunner.runs.error", errs))
 }
 
 // emit sends one log record. Run events pass the run's context so the record carries its trace context.
