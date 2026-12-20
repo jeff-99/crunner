@@ -48,8 +48,8 @@ func TestStatusRunningAndQueued(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sch := start(t, s.WithMaxConcurrentRuns(1))
 		long := func(ctx context.Context, inv *s.Invocation) error { time.Sleep(30 * time.Second); return nil }
-		mustRegister(t, sch, long, every(10*time.Second), s.WithID("first"), s.WithPriority(5), s.WithMaxDrift(time.Hour))
-		mustRegister(t, sch, long, every(10*time.Second), s.WithID("second"), s.WithMaxDrift(time.Hour))
+		mustRegister(t, sch, long, every(10*time.Second), s.WithID("first"), s.WithMaxDrift(time.Hour))
+		mustRegister(t, sch, long, every(11*time.Second), s.WithID("second"), s.WithMaxDrift(time.Hour))
 		time.Sleep(12 * time.Second)
 		synctest.Wait()
 

@@ -141,3 +141,36 @@ func ExampleScheduler_Health() {
 	// Output:
 	// true true 1 0
 }
+
+// RunNow starts an existing task immediately, outside its schedule, with the window from the end of its last
+// successful window to now. Pause holds a task without losing its progress, and Resume schedules it again as
+// after downtime.
+func ExampleScheduler_RunNow() {
+	scheduler := s.New()
+	ran := make(chan struct{})
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error {
+		fmt.Println("manual:", inv.Manual())
+		close(ran)
+		return nil
+	}, s.Every(time.Hour), s.WithID("report"))
+	_ = scheduler.Start(context.Background())
+	defer scheduler.Stop(context.Background())
+
+	if err := scheduler.RunNow(context.Background(), "report"); err != nil {
+		fmt.Println(err)
+	}
+	<-ran
+
+	_ = scheduler.Pause(context.Background(), "report")
+	info, _ := scheduler.Task("report")
+	for info.Status == s.StatusRunning { // a task paused during a run reports running until the run ends
+		time.Sleep(time.Millisecond)
+		info, _ = scheduler.Task("report")
+	}
+	fmt.Println(info.Status)
+	_ = scheduler.Resume(context.Background(), "report")
+
+	// Output:
+	// manual: true
+	// paused
+}

@@ -286,7 +286,7 @@ func appliedVersions(t *testing.T, db *sql.DB, table string) []int {
 func TestFreshDatabaseGetsTheWholeSchema(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		_, db := newStore(t, fx)
-		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 		count(t, db, "crunner_task_state")
 		count(t, db, "crunner_invocations")
 	})
@@ -303,7 +303,7 @@ func TestExistingSchemaIsKept(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, found)
 		assert.Equal(t, 7, got.Count)
-		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
@@ -312,7 +312,7 @@ func withExtraMigration(t *testing.T) {
 	t.Helper()
 	saved := migrations
 	migrations = append(append([]migration(nil), migrations...), migration{
-		version: 3,
+		version: latestVersion() + 1,
 		statements: func(d Dialect, prefix string) []string {
 			return []string{fmt.Sprintf("CREATE TABLE %sextra (x %s NOT NULL PRIMARY KEY)", prefix, d.keyType)}
 		},
@@ -328,7 +328,7 @@ func TestPendingMigrationIsApplied(t *testing.T) {
 		withExtraMigration(t)
 		upgraded, err := New(context.Background(), db, fx.dialect)
 		require.NoError(t, err)
-		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3, 4}, appliedVersions(t, db, "crunner_schema_migrations"))
 		count(t, db, "crunner_extra")
 		got, found, err := upgraded.Load(context.Background(), "t")
 		require.NoError(t, err)
@@ -348,7 +348,7 @@ func TestSchemaFromANewerVersionIsRefused(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, store)
 		assert.Contains(t, err.Error(), "newer version")
-		assert.Equal(t, []int{1, 2, 99}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3, 99}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
@@ -368,7 +368,7 @@ func TestConcurrentStartup(t *testing.T) {
 		for _, err := range errs {
 			assert.NoError(t, err)
 		}
-		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 	})
 }
 
@@ -448,12 +448,30 @@ func TestExistingRowsAfterUpgrade(t *testing.T) {
 
 		_, err = New(ctx, db, fx.dialect)
 		require.NoError(t, err)
-		assert.Equal(t, []int{1, 2}, appliedVersions(t, db, "crunner_schema_migrations"))
+		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 		var id sql.NullString
 		var attempt int
 		require.NoError(t, db.QueryRow("SELECT invocation_id, attempt FROM crunner_invocations").Scan(&id, &attempt))
 		assert.False(t, id.Valid)
 		assert.Equal(t, 1, attempt)
+		var manual bool
+		require.NoError(t, db.QueryRow("SELECT manual FROM crunner_invocations").Scan(&manual))
+		assert.False(t, manual, "rows from before the flag are kept and are not manual")
+	})
+}
+
+func TestManualInvocationIsStored(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, fx fixture) {
+		store, db := newStore(t, fx)
+		for i, manual := range []bool{true, false} {
+			rec := crunner.InvocationRecord{TaskID: "t", ID: fmt.Sprintf("inv-%d", i), Attempt: 1, Outcome: crunner.OutcomeSucceeded, Manual: manual}
+			require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t"}, rec))
+		}
+		for id, want := range map[string]bool{"inv-0": true, "inv-1": false} {
+			var manual bool
+			require.NoError(t, db.QueryRow(fmt.Sprintf("SELECT manual FROM crunner_invocations WHERE invocation_id = '%s'", id)).Scan(&manual))
+			assert.Equal(t, want, manual, id)
+		}
 	})
 }
 

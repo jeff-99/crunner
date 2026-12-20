@@ -72,7 +72,9 @@ type InvocationRecord struct {
 	// invocation is attempt 1.
 	ID      string
 	Attempt int
-	Window  Window
+	// Manual reports whether the invocation was started by Scheduler.RunNow rather than by the task's schedule.
+	Manual bool
+	Window Window
 	// ExpectedAt is when the invocation was due: the end of its window.
 	ExpectedAt time.Time
 	Outcome    Outcome

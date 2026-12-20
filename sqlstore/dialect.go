@@ -214,3 +214,16 @@ func (d Dialect) migrationTwoStatements(prefix string) []string {
 		fmt.Sprintf("CREATE INDEX %sinvocations_task_invocation ON %s (task_id, invocation_id)", prefix, inv),
 	}
 }
+
+// migrationThreeStatements adds the flag that marks invocations started by Scheduler.RunNow to the invocation
+// log. Rows from before are not manual.
+func (d Dialect) migrationThreeStatements(prefix string) []string {
+	add, column := "ADD COLUMN", "manual BOOLEAN NOT NULL DEFAULT FALSE"
+	switch d.name {
+	case "sqlserver":
+		add, column = "ADD", "manual BIT NOT NULL DEFAULT 0"
+	case "sqlite":
+		column = "manual INTEGER NOT NULL DEFAULT 0"
+	}
+	return []string{fmt.Sprintf("ALTER TABLE %sinvocations %s %s", prefix, add, column)}
+}

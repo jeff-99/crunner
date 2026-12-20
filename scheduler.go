@@ -459,8 +459,10 @@ type Scheduler struct {
 	newTaskCh chan *schedulingUnit
 	// loadRetryCh carries units whose state failed to load back to the main loop once their backoff has elapsed.
 	loadRetryCh chan *schedulingUnit
-	tasksIn     chan *schedulingUnit
-	doneCh      chan runResult
+	// controlCh carries RunNow, Pause and Resume requests to the main loop.
+	controlCh chan controlRequest
+	tasksIn   chan *schedulingUnit
+	doneCh    chan runResult
 
 	// closed by mainLoop on exit; Stop waits on it before waiting for running tasks
 	loopDone chan struct{}
@@ -529,7 +531,7 @@ type TaskInfo struct {
 }
 
 // TaskStatus is what a registered task is doing. A task has exactly one status; when more than one could
-// apply, the first of running, queued, suspended, stalled, waiting and idle is reported.
+// apply, the first of running, queued, paused, suspended, stalled, waiting and idle is reported.
 type TaskStatus int
 
 const (
@@ -544,6 +546,9 @@ const (
 	StatusQueued
 	// StatusRunning means a run is executing.
 	StatusRunning
+	// StatusPaused means the task was paused with Pause and is not scheduled until it is resumed. A task that is
+	// paused while a run executes reports StatusRunning until the run ends.
+	StatusPaused
 	// StatusSuspended means the task was suspended after too many consecutive failures and is not scheduled
 	// until it is registered again (see WithMaxConsecutiveFailures).
 	StatusSuspended
@@ -554,7 +559,7 @@ const (
 	StatusStalled
 )
 
-// String returns "idle", "waiting", "queued", "running", "suspended" or "stalled".
+// String returns "idle", "waiting", "queued", "running", "paused", "suspended" or "stalled".
 func (t TaskStatus) String() string {
 	switch t {
 	case StatusIdle:
@@ -565,6 +570,8 @@ func (t TaskStatus) String() string {
 		return "queued"
 	case StatusRunning:
 		return "running"
+	case StatusPaused:
+		return "paused"
 	case StatusSuspended:
 		return "suspended"
 	case StatusStalled:
@@ -580,6 +587,8 @@ func (su *schedulingUnit) status() TaskStatus {
 		return StatusRunning
 	case su.queued:
 		return StatusQueued
+	case su.paused:
+		return StatusPaused
 	case su.suspended:
 		return StatusSuspended
 	case su.problem != nil:
@@ -643,6 +652,12 @@ type schedulingUnit struct {
 	// state" exclusive: otherwise a write that has passed the registration check could land after RemoveTask
 	// has deleted the state, and bring it back.
 	storeMu sync.Mutex
+
+	// paused is set by Pause and cleared by Resume, by a start of the scheduler and by replacement. A paused unit
+	// is not scheduled. manual is set while the current invocation was started by RunNow. Both are owned by the
+	// main loop.
+	paused bool
+	manual bool
 
 	// problem is why the unit is not being scheduled: the error of its schedule or of loading its state. It is
 	// nil while the unit is scheduled, and is owned by the main loop.
@@ -745,6 +760,7 @@ func New(opts ...SchedulerOption) *Scheduler {
 	scheduler.tel = newTelemetry(scheduler.tracerProvider, scheduler.meterProvider, scheduler.loggerProvider)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.loadRetryCh = make(chan *schedulingUnit, scheduler.queueSize)
+	scheduler.controlCh = make(chan controlRequest, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
 
@@ -858,6 +874,11 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 		return
 	}
 
+	if su.paused {
+		s.trace("Task is paused, not scheduling", slog.String("task", su.ID()))
+		return
+	}
+
 	s.trace("Scheduling task", slog.String("task", su.ID()))
 	// Captured here, on the main loop, so that a timer left over from a previous Start cannot read the context of a later one.
 	schedCtx := s.currentCtx()
@@ -961,6 +982,7 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	su.meta.TriggerWindowStart = triggerWindowStart
 	su.meta.TriggerWindowEnd = triggerWindowEnd
 	su.meta.ExpectedTriggerTime = expectedTriggerTime
+	su.manual = false
 
 	s.startInvocation(ctx, su)
 
@@ -989,6 +1011,17 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	su.nextRun = now.Add(fireAfter)
 	su.problem = nil
 	su.publish()
+}
+
+// adopt makes the loop the owner of a unit, scheduling it for the first time in this run of the scheduler.
+func (s *Scheduler) adopt(su *schedulingUnit) {
+	if prev := s.owned[su.ID()]; prev != nil && prev != su {
+		s.release(prev) // superseded by an overwrite
+	}
+	s.owned[su.ID()] = su
+	su.loadFailures = 0 // a new start of the scheduler begins with the shortest backoff
+	su.paused = false   // and ends a pause
+	s.scheduleTask(su)  // Calculate next run time and set timer
 }
 
 // armTimer replaces the unit's timer with one that queues the unit after fireAfter.
@@ -1050,7 +1083,7 @@ func (s *Scheduler) startInvocation(ctx context.Context, su *schedulingUnit) {
 // ready queue and starts as soon as a slot is free.
 func (s *Scheduler) processTask(su *schedulingUnit) {
 	s.trace("Processing task", slog.String("task", su.ID()), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
-	if su.queued {
+	if su.queued || su.paused {
 		return
 	}
 	now := time.Now()
@@ -1059,6 +1092,11 @@ func (s *Scheduler) processTask(su *schedulingUnit) {
 		return
 	}
 
+	s.enqueue(su)
+}
+
+// enqueue puts the unit's due run in the ready queue and starts it as soon as a slot is free.
+func (s *Scheduler) enqueue(su *schedulingUnit) {
 	s.seq++
 	su.seq = s.seq
 	su.queued = true
@@ -1454,6 +1492,7 @@ func (s *Scheduler) record(su *schedulingUnit, run InvocationRecord) {
 	run.ID = su.invocationID
 	run.Attempt = su.attempt
 	run.Tags = maps.Clone(su.options.Tags)
+	run.Manual = su.manual
 	run.Window = Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd}
 	run.ExpectedAt = m.ExpectedTriggerTime
 
@@ -1515,6 +1554,10 @@ func (s *Scheduler) handleRetry(r runResult) {
 		return
 	}
 	s.record(su, InvocationRecord{Outcome: OutcomeFailed, Error: r.err.Error(), Annotations: r.annotations, StartedAt: r.start, FinishedAt: r.finished})
+	if su.paused && !su.manual {
+		s.trace("Task paused, its retry is not scheduled", slog.String("task", su.ID()))
+		return
+	}
 
 	su.lastAttemptInv = r.inv
 	su.lastAttemptErr = r.err
@@ -1652,12 +1695,7 @@ func (s *Scheduler) mainLoop() {
 						s.trace("Mainloop: Duplicate schedule request, task is already scheduled", slog.String("task", receivedUnit.ID()))
 						continue
 					}
-					if prev != nil {
-						release(prev) // superseded by an overwrite
-					}
-					owned[receivedUnit.ID()] = receivedUnit
-					receivedUnit.loadFailures = 0 // a new start of the scheduler begins with the shortest backoff
-					s.scheduleTask(receivedUnit)  // Calculate next run time and set timer
+					s.adopt(receivedUnit)
 				} else {
 					// Task was overwritten before this schedule request was processed.
 					s.trace("Mainloop: Received schedule request for overwritten task, ignoring", slog.String("task", receivedUnit.ID()))
@@ -1666,6 +1704,10 @@ func (s *Scheduler) mainLoop() {
 				// Task was removed before this schedule request was processed.
 				s.trace("Mainloop: Received schedule request for removed task, ignoring", slog.String("task", receivedUnit.ID()))
 			}
+
+		// Case 2a: RunNow, Pause and Resume
+		case req := <-s.controlCh:
+			req.reply <- s.handleControl(req)
 
 		// Case 2b: the backoff after a failed load of a task's saved state has elapsed
 		case retryUnit := <-s.loadRetryCh:

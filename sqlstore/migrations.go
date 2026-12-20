@@ -18,6 +18,7 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, statements: func(d Dialect, prefix string) []string { return d.migrationOneStatements(prefix) }},
 	{version: 2, statements: func(d Dialect, prefix string) []string { return d.migrationTwoStatements(prefix) }},
+	{version: 3, statements: func(d Dialect, prefix string) []string { return d.migrationThreeStatements(prefix) }},
 }
 
 func latestVersion() int { return migrations[len(migrations)-1].version }

@@ -43,6 +43,8 @@ type InvocationInfo interface {
 	ExpectedAt() time.Time
 	// StartedAt is when the invocation started, or for a skipped invocation when the skip was decided.
 	StartedAt() time.Time
+	// Manual reports whether the invocation was started by Scheduler.RunNow rather than by the task's schedule.
+	Manual() bool
 	// Tag returns the value of one of the task's tags.
 	Tag(key string) (string, bool)
 	// Tags returns a copy of the task's tags.
@@ -60,6 +62,7 @@ type Invocation struct {
 	taskID   string
 	id       string
 	attempt  int
+	manual   bool
 	window   Window
 	expected time.Time
 	started  time.Time
@@ -91,6 +94,9 @@ func (i *Invocation) ExpectedAt() time.Time { return i.expected }
 
 // StartedAt is when the invocation started.
 func (i *Invocation) StartedAt() time.Time { return i.started }
+
+// Manual reports whether the invocation was started by Scheduler.RunNow rather than by the task's schedule.
+func (i *Invocation) Manual() bool { return i.manual }
 
 // Stats is the task's history before this invocation.
 func (i *Invocation) Stats() Stats { return i.stats }
@@ -138,6 +144,7 @@ func (s *Scheduler) newInvocation(su *schedulingUnit, started time.Time) *Invoca
 		taskID:   su.ID(),
 		id:       su.invocationID,
 		attempt:  su.attempt,
+		manual:   su.manual,
 		window:   Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd},
 		expected: m.ExpectedTriggerTime,
 		started:  started,

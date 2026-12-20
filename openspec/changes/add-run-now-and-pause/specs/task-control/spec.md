@@ -30,8 +30,8 @@ A manual invocation SHALL have the window from the task's covered-until point to
 - **THEN** the invocation's window is [09:00, 09:20) and the next scheduled run is at 10:00 with the window [09:20, 10:00)
 
 #### Scenario: Failed manual run
-- **WHEN** a manual run for window [20s, 27s) fails
-- **THEN** covered-until stays at 20s and the next window starts at 20s
+- **WHEN** a manual run for window [20s, 27s) fails on a task with an interval of 10 seconds
+- **THEN** covered-until stays at 20s, and the next window starts at 20s and ends at 37s
 
 #### Scenario: Never run before
 - **WHEN** a task that has not been scheduled yet is run now
