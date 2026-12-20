@@ -10,7 +10,7 @@ Hosts need these for operations: re-running a job after fixing its input, and ho
 
 - Add `Scheduler.RunNow(ctx, id) error`: start an invocation of a registered task now, outside its schedule. The invocation is a normal run: it goes through the ready queue and the concurrency limit, uses the task's retry policy, callbacks, telemetry and state store, and counts toward its statistics, run limit and suspension. Its window is `[covered-until, now)`, and when it succeeds the task's covered-until point moves to now, so the next scheduled window starts there.
 - Add `Scheduler.Pause(id) error` and `Scheduler.Resume(id) error`. A paused task starts no runs and has no pending timer; its queued run is dropped and its executing run finishes normally. Resuming schedules it as after downtime: the windows that passed are merged into one run, which the drift rules may skip once and merge.
-- Add `Invocation.Manual()` and `InvocationInfo.Manual()`, `InvocationRecord.Manual`, and `TaskInfo.Paused`. The SQL store records the manual flag in a new column added by a migration.
+- Add `Invocation.Manual()` and `InvocationInfo.Manual()`, `InvocationRecord.Manual`, and the task status `StatusPaused`. The SQL store records the manual flag in a new column added by a migration.
 - Add `ErrNotRunning` and `ErrRunRejected`.
 - **BREAKING** (API): `InvocationInfo` and `InvocationRecord` gain a member, and `StateStore` implementations receive the new field. A custom `InvocationInfo` implementation, which no code in this repository has, would need the new method.
 - The exception to "window ends are points of the schedule's sequence" for a manual run's end (see design).
@@ -28,4 +28,4 @@ Hosts need these for operations: re-running a job after fixing its input, and ho
 
 - Code: new control requests handled by the main loop in `scheduler.go`, `Invocation` in `invocation.go`, `InvocationRecord` in `store.go`, a migration and the insert statement in `sqlstore`, `TaskInfo`, and tests.
 - **BREAKING** (API): the additive members above. Existing stored rows read as not manual.
-- Dependencies: none required. `add-scheduler-health` counts paused tasks once this exists.
+- Dependencies: depends on `add-scheduler-health`, which introduces `TaskStatus`; this change adds `StatusPaused` to it, and `Health` counts paused tasks automatically because it counts per status.

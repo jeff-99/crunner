@@ -95,4 +95,15 @@ Resuming a paused task SHALL schedule it from its covered-until point as after d
 
 #### Scenario: Paused snapshot
 - **WHEN** a paused task is inspected
-- **THEN** its snapshot reports it as paused
+- **THEN** its snapshot reports the status paused and no next run time
+
+### Requirement: Paused status
+A paused task SHALL report the status paused in its snapshot. The status SHALL rank after running and queued and before suspended, so that a task paused while its run executes reports running until the run ends and then reports paused. The scheduler's health SHALL count paused tasks.
+
+#### Scenario: Paused during a run
+- **WHEN** a task is paused while its run executes, and inspected before and after the run ends
+- **THEN** its snapshot reports the status running and then the status paused
+
+#### Scenario: Paused counted in health
+- **WHEN** one task is paused and the scheduler's health is read
+- **THEN** it counts one paused task and the scheduler is still ready

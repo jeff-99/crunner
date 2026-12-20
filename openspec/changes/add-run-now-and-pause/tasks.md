@@ -17,8 +17,8 @@
 
 ## 4. Pausing
 
-- [ ] 4.1 Implement `Pause`: stop the timer, drop a queued run like Stop does, mark the unit paused, publish `TaskInfo.Paused`, and do not reschedule after an executing run finishes; verify with `testing/synctest` tests for scenarios "Paused task does not run", "Pause during a run", "Pause drops a queued run" and "Pause keeps saved state"
-- [ ] 4.2 Implement `Resume`: clear the flag and schedule from the covered-until point; verify scenarios "Resume within drift" and "Resume after a long pause", that resuming an unpaused task changes nothing, and that Stop and Start and a replacement clear the pause (scenarios "Pause does not survive a restart" and "Paused snapshot")
+- [ ] 4.1 Implement `Pause`: stop the timer, drop a queued run like Stop does, mark the unit paused, add `StatusPaused` to `TaskStatus` and the status derivation (after running and queued, before suspended), and do not reschedule after an executing run finishes; verify with `testing/synctest` tests for scenarios "Paused task does not run", "Pause during a run", "Pause drops a queued run" and "Pause keeps saved state"
+- [ ] 4.2 Implement `Resume`: clear the flag and schedule from the covered-until point; verify scenarios "Resume within drift" and "Resume after a long pause", that resuming an unpaused task changes nothing, and that Stop and Start and a replacement clear the pause (scenarios "Pause does not survive a restart", "Paused snapshot", "Paused during a run" and "Paused counted in health")
 - [ ] 4.3 Verify that a paused task can still be run now and stays paused afterwards
 
 ## 5. Documentation and integration
