@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"sync"
 	"testing"
@@ -235,10 +236,36 @@ func TestNoDDLRights(t *testing.T) {
 			t.Skip("no limited connection for this dialect")
 		}
 		db := fx.limited(t)
+		started := time.Now()
 		store, err := New(context.Background(), db, fx.dialect)
 		assert.Error(t, err)
 		assert.Nil(t, store)
+		assert.Less(t, time.Since(started), 2*time.Second, "a permanent failure is not waited out")
 	})
+}
+
+func TestContentionOutlastingTheContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "locked.db")
+	dsn := "file:" + path + "?_pragma=busy_timeout(50)&_pragma=journal_mode(WAL)"
+	holder, err := sql.Open("sqlite", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { holder.Close() })
+	conn, err := holder.Conn(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	_, err = conn.ExecContext(context.Background(), "BEGIN IMMEDIATE")
+	require.NoError(t, err)
+
+	db, err := sql.Open("sqlite", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	store, err := New(ctx, db, SQLite)
+	assert.Nil(t, store)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "create migrations table")
 }
 
 func appliedVersions(t *testing.T, db *sql.DB, table string) []int {
@@ -428,4 +455,24 @@ func TestExistingRowsAfterUpgrade(t *testing.T) {
 		assert.False(t, id.Valid)
 		assert.Equal(t, 1, attempt)
 	})
+}
+
+func TestConcurrentStartupIsReliableOnSQLite(t *testing.T) {
+	fx := sqliteFixture()
+	for round := 0; round < 100; round++ {
+		db := fx.open(t)
+		var wg sync.WaitGroup
+		errs := make([]error, 5)
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, errs[i] = New(context.Background(), db, fx.dialect)
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			require.NoError(t, err, "round %d", round)
+		}
+	}
 }
