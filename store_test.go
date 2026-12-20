@@ -3,6 +3,7 @@ package crunner_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ type testStore struct {
 
 	mu        sync.Mutex
 	loads     int
+	loadTimes []time.Time
 	deletes   int
 	records   []s.InvocationRecord
 	states    []s.TaskState
@@ -33,6 +35,7 @@ func newTestStore() *testStore { return &testStore{mem: s.NewMemoryStateStore()}
 func (ts *testStore) Load(ctx context.Context, id string) (s.TaskState, bool, error) {
 	ts.mu.Lock()
 	ts.loads++
+	ts.loadTimes = append(ts.loadTimes, time.Now())
 	err := ts.loadErr
 	ts.mu.Unlock()
 	if err != nil {
@@ -251,7 +254,7 @@ func TestFailedBackfillWindowRunsAgainAfterRestart(t *testing.T) {
 	})
 }
 
-func TestLoadErrorKeepsTaskUnscheduledUntilNextStart(t *testing.T) {
+func TestLoadErrorKeepsTaskUnscheduledAndTheNextStartLoadsAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newTestStore()
 		w := newWindowLog()
@@ -562,4 +565,127 @@ func TestWriteRacingARemovalDoesNotBringTheStateBack(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, found, "the removed task's state was written back")
 	assert.NoError(t, sch.Stop(context.Background()))
+}
+
+func (ts *testStore) loadOffsets(origin time.Time) []time.Duration {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	var out []time.Duration
+	for _, at := range ts.loadTimes {
+		out = append(out, at.Sub(origin))
+	}
+	return out
+}
+
+func TestFailedLoadIsRetriedWithoutARestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore()
+		w := newWindowLog()
+		assert.NoError(t, store.Record(context.Background(), s.TaskState{TaskID: "t", CoveredUntil: w.t0}, s.InvocationRecord{}))
+		store.set(func() { store.loadErr = errors.New("store down") })
+
+		sch := start(t, s.WithStateStore(store))
+		mustRegister(t, sch, okTask(w), every(10*time.Second), s.WithID("t"))
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		assert.Empty(t, w.runs(), "no run while the load fails")
+		info, _ := sch.Task("t")
+		assert.True(t, info.NextRunTime.IsZero())
+
+		store.set(func() { store.loadErr = nil })
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		runs := w.runs()
+		if assert.NotEmpty(t, runs, "scheduled after the store recovered, without a Start or a registration") {
+			assert.Equal(t, sec(0), runs[0].start, "from the saved covered-until point")
+			assert.Equal(t, sec(10), runs[0].end)
+		}
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
+func TestFailedLoadsBackOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore()
+		w := newWindowLog()
+		store.set(func() { store.loadErr = errors.New("store down") })
+
+		sch := start(t, s.WithStateStore(store))
+		mustRegister(t, sch, okTask(w), every(10*time.Second), s.WithID("t"))
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		offsets := store.loadOffsets(w.t0)
+		want := []time.Duration{0, 1 * time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second, 31 * time.Second, 63 * time.Second, 123 * time.Second}
+		if assert.GreaterOrEqual(t, len(offsets), len(want)) {
+			assert.Equal(t, want, offsets[:len(want)])
+			for i := len(want); i < len(offsets); i++ {
+				assert.Equal(t, time.Minute, offsets[i]-offsets[i-1], "then once a minute")
+			}
+		}
+		assert.Len(t, offsets, 15)
+		assert.Empty(t, w.runs(), "the task never runs while its state cannot be loaded")
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
+func TestLoadRetryIsCancelledByRemoval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore()
+		store.set(func() { store.loadErr = errors.New("store down") })
+		sch := start(t, s.WithStateStore(store))
+		mustRegister(t, sch, okTask(newWindowLog()), every(10*time.Second), s.WithID("t"))
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		before := store.loadCount()
+
+		assert.NoError(t, sch.RemoveTask(context.Background(), "t"))
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, before, store.loadCount(), "no load is attempted for a removed task")
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
+func TestLoadRetryIsCancelledByStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore()
+		store.set(func() { store.loadErr = errors.New("store down") })
+		sch := start(t, s.WithStateStore(store))
+		mustRegister(t, sch, okTask(newWindowLog()), every(10*time.Second), s.WithID("t"))
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		assert.NoError(t, sch.Stop(context.Background()))
+		before := store.loadCount()
+
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, before, store.loadCount(), "no load is attempted while the scheduler is stopped")
+
+		assert.NoError(t, sch.Start(t.Context()))
+		synctest.Wait()
+		assert.Greater(t, store.loadCount(), before, "the next start loads again")
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
+
+func TestFailedLoadsAreLoggedOnceAndRecoveryIsAnnounced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore()
+		store.set(func() { store.loadErr = errors.New("store down") })
+		logs := &recordingHandler{level: slog.LevelDebug}
+		sch := start(t, s.WithStateStore(store), s.WithLogger(slog.New(logs)))
+		mustRegister(t, sch, okTask(newWindowLog()), every(10*time.Second), s.WithID("t"))
+		time.Sleep(250 * time.Second) // 10 failed attempts
+		synctest.Wait()
+		assert.Equal(t, 10, store.loadCount())
+		assert.Equal(t, 1, logs.count(slog.LevelError), "only the first failure of the series is an error")
+		assert.Equal(t, 9, logs.countMessage(slog.LevelDebug, "Failed to load task state again"))
+
+		store.set(func() { store.loadErr = nil })
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, 1, logs.countMessage(slog.LevelInfo, "Task state loaded after failed attempts"))
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
 }

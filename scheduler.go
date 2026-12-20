@@ -456,8 +456,10 @@ type Scheduler struct {
 	tasks sync.Map
 
 	newTaskCh chan *schedulingUnit
-	tasksIn   chan *schedulingUnit
-	doneCh    chan runResult
+	// loadRetryCh carries units whose state failed to load back to the main loop once their backoff has elapsed.
+	loadRetryCh chan *schedulingUnit
+	tasksIn     chan *schedulingUnit
+	doneCh      chan runResult
 
 	// closed by mainLoop on exit; Stop waits on it before waiting for running tasks
 	loopDone chan struct{}
@@ -575,6 +577,10 @@ type schedulingUnit struct {
 	// has deleted the state, and bring it back.
 	storeMu sync.Mutex
 
+	// loadFailures counts the failed loads of the unit's saved state in a row; it sets the backoff before the
+	// next attempt. It is owned by the main loop.
+	loadFailures int
+
 	meta    *unitMeta
 	options schedulingOptions
 
@@ -657,6 +663,7 @@ func New(opts ...SchedulerOption) *Scheduler {
 	scheduler.maxConsecutiveFailures = max(scheduler.maxConsecutiveFailures, 0)
 	scheduler.tel = newTelemetry(scheduler.tracerProvider, scheduler.meterProvider, scheduler.loggerProvider)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
+	scheduler.loadRetryCh = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
 
@@ -1242,13 +1249,57 @@ func (s *Scheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
 
 // restore loads the unit's saved state the first time it is scheduled. It reports false when the load
 // failed: the unit is then left unscheduled, like after a schedule error, and loads again at the next Start.
+// Backoff between attempts to load a task's saved state: one second, doubling up to one minute.
+const (
+	loadRetryMinDelay = time.Second
+	loadRetryMaxDelay = time.Minute
+)
+
+// loadRetryDelay returns the wait after the n-th failed load in a row (n starts at 1).
+func loadRetryDelay(n int) time.Duration {
+	if n > 7 {
+		return loadRetryMaxDelay
+	}
+	return min(loadRetryMinDelay<<(n-1), loadRetryMaxDelay)
+}
+
+// loadFailed handles a failed load of a task's saved state. The task is not scheduled and never falls back
+// to fresh state; the load is tried again after a backoff for as long as the scheduler runs and the task stays
+// registered. The first failure of a series is logged as an error and the repeats at debug level.
+func (s *Scheduler) loadFailed(su *schedulingUnit, err error) {
+	su.loadFailures++
+	delay := loadRetryDelay(su.loadFailures)
+	if su.loadFailures == 1 {
+		s.log(slog.LevelError, "Failed to load task state; the task is not scheduled and the load is retried", slog.Any("error", err), slog.String("task", su.ID()), slog.Duration("retryIn", delay))
+	} else {
+		s.log(slog.LevelDebug, "Failed to load task state again", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("failures", su.loadFailures), slog.Duration("retryIn", delay))
+	}
+	su.nextRun = time.Time{}
+	su.publish()
+
+	// The unit has no run timer while it is not restored, so its timer field holds the retry. release and the
+	// main loop's exit stop it, which cancels the retry on stop, removal and replacement.
+	schedCtx := s.currentCtx()
+	if su.timer != nil {
+		su.timer.Stop()
+	}
+	su.timer = time.AfterFunc(delay, func() {
+		select {
+		case s.loadRetryCh <- su:
+		case <-schedCtx.Done():
+		}
+	})
+}
+
 func (s *Scheduler) restore(ctx context.Context, su *schedulingUnit) bool {
 	state, found, err := s.stateStore.Load(ctx, su.ID())
 	if err != nil {
-		s.log(slog.LevelError, "Failed to load task state; task is not scheduled until the next Start", slog.Any("error", err), slog.String("task", su.ID()))
-		su.nextRun = time.Time{}
-		su.publish()
+		s.loadFailed(su, err)
 		return false
+	}
+	if su.loadFailures > 0 {
+		s.log(slog.LevelInfo, "Task state loaded after failed attempts", slog.String("task", su.ID()), slog.Int("failures", su.loadFailures))
+		su.loadFailures = 0
 	}
 	su.restored = true
 	if !found {
@@ -1461,6 +1512,7 @@ func (s *Scheduler) mainLoop() {
 		select {
 		case <-s.doneCh:
 		case <-s.tasksIn:
+		case <-s.loadRetryCh:
 		default:
 			drained = true
 		}
@@ -1513,7 +1565,8 @@ func (s *Scheduler) mainLoop() {
 						release(prev) // superseded by an overwrite
 					}
 					owned[receivedUnit.ID()] = receivedUnit
-					s.scheduleTask(receivedUnit) // Calculate next run time and set timer
+					receivedUnit.loadFailures = 0 // a new start of the scheduler begins with the shortest backoff
+					s.scheduleTask(receivedUnit)  // Calculate next run time and set timer
 				} else {
 					// Task was overwritten before this schedule request was processed.
 					s.trace("Mainloop: Received schedule request for overwritten task, ignoring", slog.String("task", receivedUnit.ID()))
@@ -1521,6 +1574,15 @@ func (s *Scheduler) mainLoop() {
 			} else {
 				// Task was removed before this schedule request was processed.
 				s.trace("Mainloop: Received schedule request for removed task, ignoring", slog.String("task", receivedUnit.ID()))
+			}
+
+		// Case 2b: the backoff after a failed load of a task's saved state has elapsed
+		case retryUnit := <-s.loadRetryCh:
+			if s.isRegistered(retryUnit) && owned[retryUnit.ID()] == retryUnit && !retryUnit.restored {
+				s.trace("Mainloop: Retrying the load of a task's saved state", slog.String("task", retryUnit.ID()))
+				s.scheduleTask(retryUnit)
+			} else {
+				s.trace("Mainloop: Load retry for a removed or replaced task, ignoring", slog.String("task", retryUnit.ID()))
 			}
 
 		// Case 3: A task run finished
