@@ -799,6 +799,12 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	} else {
 		triggerWindowEnd = *skippedEnd
 		for err == nil && !triggerWindowEnd.After(now) {
+			// Catching up steps through every missed point on the main loop, which can take very long after a
+			// long outage on a short interval; a stop must not have to wait for it.
+			if schedCtx.Err() != nil {
+				s.trace("Scheduler stopped while catching up", slog.String("task", su.ID()))
+				return
+			}
 			var next time.Time
 			next, err = su.schedule.Next(ctx, triggerWindowStart, &triggerWindowEnd)
 			if err == nil && !next.After(triggerWindowEnd) {
@@ -810,6 +816,12 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	if errors.Is(err, ErrNoMoreRuns) {
 		s.log(slog.LevelDebug, "Schedule has no more runs", slog.String("task", su.ID()))
 		s.complete(su, CompletedScheduleExhausted)
+		return
+	}
+	if err != nil && schedCtx.Err() != nil {
+		// The scheduler stopped while the schedule was computing, so the error is the cancellation, not a
+		// failure of the schedule. The next Start schedules the task again.
+		s.trace("Scheduler stopped while computing the next run", slog.String("task", su.ID()), slog.Any("error", err))
 		return
 	}
 	if err != nil {
