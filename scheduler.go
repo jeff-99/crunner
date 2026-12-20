@@ -1469,14 +1469,21 @@ func (s *Scheduler) mainLoop() {
 			s.trace("Mainloop: Context canceled, shutting down")
 			return // Exit loop
 
-		// Case 2: New task registration or reschedule request (from RegisterTask or rescheduling after execution)
+		// Case 2: first scheduling of a task, requested by RegisterTask and by Start
 		case receivedUnit := <-s.newTaskCh:
 			// Check if the received unit is still the one registered for its ID.
 			if currentVal, ok := s.tasks.Load(receivedUnit.ID()); ok {
 				if currentUnit, isUnit := currentVal.(*schedulingUnit); isUnit && currentUnit == receivedUnit {
 					// Only schedule if the received unit is the currently registered one.
 					s.trace("Mainloop: Received schedule/reschedule request", slog.String("task", receivedUnit.ID()))
-					if prev := owned[receivedUnit.ID()]; prev != nil && prev != receivedUnit {
+					prev := owned[receivedUnit.ID()]
+					if prev == receivedUnit {
+						// Start and RegisterTask can both ask for the first scheduling of a task. Scheduling it twice
+						// would arm a second timer and run a window twice.
+						s.trace("Mainloop: Duplicate schedule request, task is already scheduled", slog.String("task", receivedUnit.ID()))
+						continue
+					}
+					if prev != nil {
 						release(prev) // superseded by an overwrite
 					}
 					owned[receivedUnit.ID()] = receivedUnit
