@@ -91,3 +91,14 @@ The success, error, skip and suspend callbacks SHALL receive a read-only view of
 #### Scenario: Suspend callback identifies the task
 - **WHEN** a task with ID "export" is suspended
 - **THEN** the suspend callback receives a view reporting task ID "export", the window of the invocation that failed last, and its error
+
+### Requirement: Invocations report manual runs
+An invocation SHALL report whether it was started by running the task now rather than by its schedule, to the task and to its callbacks.
+
+#### Scenario: Scheduled run
+- **WHEN** a task runs on its schedule
+- **THEN** its invocation reports that it is not manual
+
+#### Scenario: Manual run
+- **WHEN** a task is run now
+- **THEN** its invocation, and the invocation passed to its success and error callbacks, report that it is manual

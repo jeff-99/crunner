@@ -192,7 +192,10 @@ of being skipped.
 - When no retry fits, the invocation fails as in 5.5: its window is merged into the next one, with no skip
   callback.
 - A retry that waits in the queue (`WithMaxConcurrentRuns`) beyond MaxDrift measured from the window end is
-  dropped, not skipped; the last attempt's failure is the final outcome.
+  dropped, not skipped; the last attempt's failure is the final outcome. The scheduler saves that final
+  outcome (counts, covered-until point, last error) and records the retry that did not run with the outcome
+  `abandoned`, the attempt number it would have had and no start or finish time, so a run limit reached this
+  way survives a restart.
 - `Stop`, removal or replacement during a backoff drops the retry. After a restart the window is covered by
   a new invocation (new ID, attempt 1).
 - Each attempt has its own span and record; `inv.ID()` is shared by all attempts, `inv.Attempt()` counts
@@ -328,15 +331,48 @@ and logs no error. Any other error from `Next` is logged and leaves the task reg
   large MaxDrift for "run whenever possible".
 - **Later time.** Registering `At(t2)` with `t2` after `t` under the same ID runs the window [`t`, `t2`).
 
-## 9. Observability
+## 9. Running a task now, and pausing it
+
+`Scheduler.RunNow(ctx, id)` starts an invocation of an existing task immediately, outside its schedule. It is a
+normal run: it waits in the ready queue like any due run (`WithMaxConcurrentRuns`, priority), uses the task's
+retry policy, callbacks, telemetry and state store, and counts in its statistics, run limit and suspension.
+`inv.Manual()` is true for it, and so is `InvocationRecord.Manual` (the `manual` column of the SQL log).
+
+- **Window.** `[covered-until, now)`: from the end of the task's last successful window to the time of the
+  call. A task that has not been scheduled yet gets an empty window at the time of the call.
+- **Success** moves covered-until to the end of that window, so the next scheduled window starts there. A cron
+  schedule stays on its grid (the next run is the next matching time). An interval schedule continues from the
+  manual run's end: with an interval of 10s, a run now at 27s is followed by a run at 37s with the window
+  [27s, 37s). This is the one case where a window end is not a point of the schedule's original sequence.
+- **Failure** leaves the window open, like any failed run. The next run covers it too; for an interval schedule
+  it ends one interval after the manual run's end, so a manual run at 7s that fails is followed by a run at
+  17s with the window [0s, 17s).
+- **Rejected** with `ErrRunRejected` when a run of the task is executing or queued, the task is suspended,
+  it reached its maximum number of runs, or the time is after its `NotAfter`. `ErrNotRunning` when the
+  scheduler is not running, `ErrTaskNotFound` for an unknown ID. A backfilling task is not rejected: its run
+  now covers the whole backlog in one window.
+
+`Pause(ctx, id)` and `Resume(ctx, id)` hold a task without deleting its saved state, which `RemoveTask` does.
+
+- A paused task starts no runs and has no timer. A run waiting in the queue is dropped without executing it or
+  calling a callback, and its window stays uncovered. A run that is executing finishes and is recorded; the
+  task is then not scheduled again. Its status is `StatusPaused` (`StatusRunning` until the run ends).
+- Pausing is neither a failure nor a skip, and nothing is skipped while paused.
+- **Resume** schedules the task as after downtime (5.3): the windows that passed merge into one run from the
+  covered-until point. Within MaxDrift it runs at once; beyond it, the late run is skipped once, with the skip
+  callback, and the next run covers the whole gap.
+- A pause is not saved. A stop and start of the scheduler and a replacement of the task end it. A paused task
+  can still be run now, and stays paused afterwards.
+
+## 10. Observability
 
 | Question | Where to look |
 |---|---|
-| Was a window skipped? | `outcome = 'skipped'` rows; `crunner.task.skips`; skip callback; warn log "Task run skipped due to excessive drift" |
+| Was a window skipped? | `outcome = 'skipped'` rows; `crunner.task.skips`; skip callback; warn log "Task run skipped due to excessive drift" for the first skip of a series (later ones log at debug) and info "Task runs again after skips" |
 | How long was the task unable to run? | `skipped_at - expected_at` on the skip row, or the next run's window length |
 | What did a run cover? | `inv.Window()`, or `window_start`/`window_end` on the record |
-| Is a backfill in progress? | Runs whose `window_end` is far before `started_at` (`expected_at` is set to the start time, so it will not show it), many runs per second for one task; trace log "Task is backfilling" |
-| Which attempts made up an invocation? | `invocation_id` and `attempt` on the records; `crunner.invocation.*` span attributes; `crunner.task.retries`; warn log "Task attempt failed; retrying" |
+| Is a backfill in progress? | Runs whose `window_end` is far before `started_at` (`expected_at` is set to the start time, so it will not show it), many runs per second for one task; info logs "Task backfilling" and "Task caught up" |
+| Which attempts made up an invocation? | `invocation_id` and `attempt` on the records; `crunner.invocation.*` span attributes; `crunner.task.retries`; debug log "Task attempt failed; retrying" |
 | Is the task late? | `crunner.task.run.drift`. **Does not show backfill lag**: backfilling windows have expected time = now. |
 
 Known gaps (current behaviour, not guarantees):
@@ -347,7 +383,7 @@ Known gaps (current behaviour, not guarantees):
 - A downtime skip and an overlap skip share the same `skipped` outcome and cannot be told apart other than
   by the size of `skipped_at - expected_at`.
 
-## 10. Verified timelines
+## 11. Verified timelines
 
 These were run against the scheduler with a fake clock (`testing/synctest`), restarting with a shared store.
 

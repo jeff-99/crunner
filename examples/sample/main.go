@@ -65,7 +65,7 @@ func main() {
 			},
 			crunner.Every(every),
 			crunner.WithID(name),
-			crunner.WithMaxDrift(time.Duration(int(every) / 2)),
+			crunner.WithMaxDrift(time.Duration(int(every)/2)),
 		)
 		if err != nil {
 			log.Fatalf("register %s: %v", name, err)

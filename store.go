@@ -40,9 +40,14 @@ const (
 	OutcomeFailed
 	// OutcomeSkipped means the invocation was skipped because it would have started more than MaxDrift late.
 	OutcomeSkipped
+	// OutcomeAbandoned means a retry of the invocation was dropped before it started, because it waited in the
+	// ready queue longer than the task's MaxDrift allows. Nothing ran for this attempt: the failure of the
+	// invocation's last executed attempt is its final outcome. A store that switches over Outcome must
+	// handle this value.
+	OutcomeAbandoned
 )
 
-// String returns "succeeded", "failed" or "skipped".
+// String returns "succeeded", "failed", "skipped" or "abandoned".
 func (o Outcome) String() string {
 	switch o {
 	case OutcomeSucceeded:
@@ -51,12 +56,15 @@ func (o Outcome) String() string {
 		return "failed"
 	case OutcomeSkipped:
 		return "skipped"
+	case OutcomeAbandoned:
+		return "abandoned"
 	}
 	return fmt.Sprintf("Outcome(%d)", int(o))
 }
 
-// InvocationRecord describes one executed attempt or one invocation skipped for drift. A store may write
-// it to a log.
+// InvocationRecord describes one executed attempt, one invocation skipped for drift, or one retry that was
+// dropped before it started (OutcomeAbandoned, which has no start or finish time). A store may write it to a
+// log.
 type InvocationRecord struct {
 	TaskID string
 	Tags   map[string]string
@@ -64,7 +72,9 @@ type InvocationRecord struct {
 	// invocation is attempt 1.
 	ID      string
 	Attempt int
-	Window  Window
+	// Manual reports whether the invocation was started by Scheduler.RunNow rather than by the task's schedule.
+	Manual bool
+	Window Window
 	// ExpectedAt is when the invocation was due: the end of its window.
 	ExpectedAt time.Time
 	Outcome    Outcome
@@ -80,12 +90,22 @@ type InvocationRecord struct {
 }
 
 // StateStore saves the progress of tasks so that they resume from their last successful window after a
-// restart or a re-registration, and receives a record of every invocation.
+// restart or a re-registration, and receives a record of every invocation. A store must handle every
+// Outcome, including OutcomeAbandoned.
 //
-// Delivery is at-least-once: a crash between a run finishing and Record returning, or a failed Record,
-// makes the window run again, so tasks should be idempotent per window. Calls are made on the scheduler's
-// main loop with a context bounded by the schedule timeout (Load, Record) or by the caller (Delete); a
-// store must be fast and respect its context, because a slow store delays every task.
+// Delivery is at-least-once: a window that was not saved as covered runs again after a restart or a
+// re-registration with the same store. That happens after a crash between a run finishing and Record
+// returning, and after a failed Record followed by a restart before a later Record succeeds. A running
+// scheduler continues from its own progress when a Record fails, so a failed Record changes nothing until the
+// scheduler is replaced. Because each window starts where the last saved window ended, the first window
+// after such a restart can overlap a range that already ran: tasks should be idempotent for a range of time,
+// not only for one invocation. Invocation records can be missing after a failed Record, and a retried
+// Record can write a record again.
+//
+// Calls are made from more than one goroutine: Load and Record from the scheduler's main loop, and Delete from
+// the goroutine that calls RemoveTask, so a store must be safe for concurrent use. The context of Load and
+// Record is bounded by the schedule timeout and the context of Delete is the caller's. A store must return
+// promptly when its context ends, because a slow store delays every task: the main loop waits for each call.
 type StateStore interface {
 	// Load returns the saved state of a task, and false when there is none.
 	Load(ctx context.Context, taskID string) (state TaskState, found bool, err error)
@@ -97,7 +117,8 @@ type StateStore interface {
 }
 
 // MemoryStateStore is the default StateStore. It keeps each task's latest state in memory and no run log,
-// so it never grows beyond one entry per task ID and is lost when the process exits.
+// so it never grows beyond one entry per task ID and is lost when the process exits. It is safe for
+// concurrent use. Create it with NewMemoryStateStore; the zero value is not usable.
 type MemoryStateStore struct {
 	mu     sync.Mutex
 	states map[string]TaskState

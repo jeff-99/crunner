@@ -236,3 +236,37 @@ func TestOneTimeScheduleZeroTimeIsRejected(t *testing.T) {
 	assert.ErrorIs(t, err, s.ErrInvalidSchedule)
 	assert.Empty(t, sch.ScheduledTasks())
 }
+
+func TestCronPrefixWithoutAnExpressionIsAnErrorNotAPanic(t *testing.T) {
+	for _, spec := range []string{"CRON_TZ=UTC", "TZ=UTC", "CRON_TZ=UTC   ", "TZ=UTC ", "CRON_TZ=", "TZ="} {
+		assert.NotPanics(t, func() {
+			_, err := s.Cron(spec)
+			assert.Error(t, err, "%q", spec)
+		}, "%q", spec)
+	}
+}
+
+func TestCronPrefixWithoutATimeZoneName(t *testing.T) {
+	_, err := s.Cron("CRON_TZ= 0 9 * * *")
+	assert.Error(t, err)
+	_, err = s.Cron("TZ= 0 9 * * *")
+	assert.Error(t, err)
+}
+
+func TestCronExpressionThatNeverMatchesIsRejected(t *testing.T) {
+	for _, spec := range []string{"0 0 31 2 *", "0 0 30 2 *", "0 0 31 4 *"} {
+		_, err := s.Cron(spec)
+		assert.Error(t, err, "%q", spec)
+	}
+	_, err := s.Cron("CRON_TZ=Asia/Tokyo 0 0 31 2 *")
+	assert.Error(t, err, "also with a time zone prefix")
+}
+
+func TestCronLeapDayIsAccepted(t *testing.T) {
+	schedule, err := s.Cron("0 0 29 2 *", s.WithLocation(time.UTC))
+	assert.NoError(t, err)
+
+	next, err := schedule.Next(context.Background(), time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), nil)
+	assert.NoError(t, err)
+	assert.True(t, time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC).Equal(next), "got %s", next)
+}

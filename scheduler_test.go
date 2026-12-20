@@ -1968,7 +1968,7 @@ func TestTaskInspectionLifecycle(t *testing.T) {
 		assert.Equal(t, "job", info.ID)
 		assert.True(t, info.NextRunTime.IsZero(), "not scheduled before Start")
 		assert.Zero(t, info.Count)
-		assert.False(t, info.Running)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 
 		assert.NoError(t, scheduler.Start(t.Context()))
 		synctest.Wait()
@@ -1976,12 +1976,12 @@ func TestTaskInspectionLifecycle(t *testing.T) {
 		assert.Equal(t, 10*time.Second, rel(info.NextRunTime), "waiting for the first window to end")
 		assert.Equal(t, time.Duration(0), rel(info.Window.Start))
 		assert.Equal(t, 10*time.Second, rel(info.Window.End))
-		assert.False(t, info.Running)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 
 		time.Sleep(12 * time.Second) // 12s: run in progress (10s-15s)
 		synctest.Wait()
 		info, _ = scheduler.Task("job")
-		assert.True(t, info.Running)
+		assert.Equal(t, s.StatusRunning, info.Status)
 		assert.True(t, info.NextRunTime.IsZero(), "next run unknown while running")
 		assert.Equal(t, 10*time.Second, rel(info.Window.End), "window of the executing run")
 		assert.Zero(t, info.Count, "run not finished yet")
@@ -1989,7 +1989,7 @@ func TestTaskInspectionLifecycle(t *testing.T) {
 		time.Sleep(4 * time.Second) // 16s: finished
 		synctest.Wait()
 		info, _ = scheduler.Task("job")
-		assert.False(t, info.Running)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 		assert.Equal(t, 1, info.Count)
 		assert.Equal(t, 1, info.Succeeded)
 		assert.Equal(t, 0, info.Failed)
@@ -2003,7 +2003,7 @@ func TestTaskInspectionLifecycle(t *testing.T) {
 		scheduler.Stop(context.Background())
 		info, _ = scheduler.Task("job")
 		assert.True(t, info.NextRunTime.IsZero(), "nothing pending after Stop")
-		assert.False(t, info.Running)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 		assert.Equal(t, 1, info.Count, "counts are kept")
 	})
 }
@@ -2202,7 +2202,7 @@ func TestTaskInfoPriority(t *testing.T) {
 
 	info, _ := scheduler.Task("default")
 	assert.Equal(t, 0, info.Priority)
-	assert.False(t, info.Queued)
+	assert.NotEqual(t, s.StatusQueued, info.Status)
 	info, _ = scheduler.Task("neg")
 	assert.Equal(t, -5, info.Priority)
 
@@ -2217,4 +2217,24 @@ func TestRegisterTaskReportsEveryInvalidOption(t *testing.T) {
 	assert.ErrorIs(t, err, s.ErrInvalidOption)
 	assert.ErrorContains(t, err, "success callback must not be nil")
 	assert.ErrorContains(t, err, "maxRuns must be > 0")
+}
+
+func TestNilSchedulingOptionIsRejected(t *testing.T) {
+	task := func(context.Context, *s.Invocation) error { return nil }
+	scheduler := s.New()
+
+	err := scheduler.RegisterTask(task, s.Every(time.Second), s.WithID("t"), nil, s.WithPriority(1))
+	assert.ErrorIs(t, err, s.ErrInvalidOption)
+	assert.Empty(t, scheduler.ScheduledTasks(), "no task is stored")
+
+	err = scheduler.RegisterTask(nil, s.Every(time.Second), nil)
+	assert.ErrorIs(t, err, s.ErrInvalidOption)
+	assert.ErrorIs(t, err, s.ErrInvalidTask, "reported together with the other problem")
+}
+
+func TestNilSchedulerOptionIsIgnored(t *testing.T) {
+	assert.NotPanics(t, func() {
+		scheduler := s.New(nil, s.WithQueueSize(7), nil)
+		assert.NotNil(t, scheduler)
+	})
 }

@@ -2,7 +2,7 @@
 
 ## Context
 
-The `crunner` library schedules Go functions and has no I/O of its own, no config format, no persistence by default (see `add-state-store`) and no process handling. A cron replacement therefore is a new layer on top: a config loader and reconciler, an executor for external commands, and operational plumbing. See proposal.md for motivation and the list of changes this one depends on. The config's rule that the root package prefers the standard library shapes where the new code lives.
+The `crunner` library schedules Go functions and has no I/O of its own, no config format, no persistence by default (the default store is in memory; `sqlstore` is the opt-in database store) and no process handling. A cron replacement therefore is a new layer on top: a config loader and reconciler, an executor for external commands, and operational plumbing. See proposal.md for motivation and the list of changes this one depends on. The config's rule that the root package prefers the standard library shapes where the new code lives.
 
 ## Goals / Non-Goals
 
@@ -20,7 +20,7 @@ The `crunner` library schedules Go functions and has no I/O of its own, no confi
 ## Decisions
 
 ### Nested module for the daemon
-`cmd/crunnerd`, `cmd/crunnerctl` and their packages live in a nested Go module (`daemon/`) that requires `crunner` and a TOML parser. The root module keeps its standard-library-only dependency set. Alternative: same module with the dependency, which would force every library user to download a TOML parser.
+`cmd/crunnerd`, `cmd/crunnerctl` and their packages live in a nested Go module (`daemon/`) that requires `crunner` and a TOML parser. The root module keeps its small dependency set (the cron parser and the OpenTelemetry API). Alternative: same module with the dependency, which would force every library user to download a TOML parser.
 
 ### TOML for configuration
 No indentation pitfalls, comments, typed durations as strings, well suited for `/etc`. YAML was rejected for its implicit typing and ambiguity; JSON for lacking comments. Unknown keys are errors, so typos do not silently disable options.
@@ -47,11 +47,11 @@ On timeout, stop or removal the library cancels the run's context; the handler s
 ### Output capture
 Pipes feed line-oriented readers that log through the daemon's logger with a per-run byte cap. Pipes (rather than files) avoid the permission problems of log files owned by other users.
 
-### Hooks run inside the task wrapper
-The library's success and error callbacks do not receive trigger metadata, but the task function does. The daemon's task wrapper therefore runs the main command, then the matching hook with the same metadata and error, with its own timeout; a failing hook is only logged. `on_skip` uses the library's skip callback, which receives the skipped window.
+### Hooks use the library's callbacks
+The library's success, error and skip callbacks receive an `InvocationInfo` with the window, the attempt, the tags, the statistics before the run and `Manual()`, so the hooks need no wrapper around the task. The daemon registers `on_success`, `on_error` and `on_skip` as `WithSuccessCallback`, `WithErrorCallback` and `WithSkipCallback`, builds the same `CRUNNER_*` variables from the `InvocationInfo`, and runs the hook with its own timeout; a failing hook is only logged. Success and error callbacks run on the run's goroutine and hold its slot, so the hook timeout also bounds how long a hook can delay the next run; the skip callback runs asynchronously.
 
 ### State store
-The library ships only an in-memory store, so the daemon provides a file-backed `StateStore` (one JSON file per job, written to a temp file, fsynced and renamed). The job-name-to-file mapping is safe because job names are restricted to a small character set. A lock file in the state directory (`flock`) enforces a single instance.
+The library ships an in-memory store and a SQL store (`sqlstore`). A cron replacement should need no database, so the daemon provides a file-backed `StateStore` (one JSON file per job, written to a temp file, fsynced and renamed). The job-name-to-file mapping is safe because job names are restricted to a small character set. A lock file in the state directory (`flock`) enforces a single instance.
 
 ### Control API
 HTTP with JSON bodies over a Unix socket, so `curl --unix-socket` works for debugging and `crunnerctl` stays small. Peer credentials come from `SO_PEERCRED` on the accepted connection. Authorisation is by uid: root for mutating requests, plus per-job `allow_run_users` for manual runs.
@@ -68,7 +68,7 @@ HTTP with JSON bodies over a Unix socket, so `curl --unix-socket` works for debu
 - [A command ignoring SIGTERM delays the stop] → The kill grace period bounds it, then SIGKILL.
 - [Time zone data missing on minimal hosts] → Validation reports the unknown zone at load.
 - [Blocking on Linux-specific syscalls] → The daemon targets Linux only; non-Linux builds are not supported in this change.
-- [Dependent changes land late] → The tasks are ordered so that parts needing them (catch-up, `run`, jitter, limits) come last.
+- [Jitter is not in the library yet] → The task that maps jobs to scheduler options leaves `jitter` for last, after its library change.
 
 ## Migration Plan
 

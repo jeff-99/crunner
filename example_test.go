@@ -24,15 +24,15 @@ func ExampleScheduler_ScheduledTasks() {
 	_ = scheduler.RegisterTask(task, s.Every(time.Hour), s.WithID("cleanup"))
 
 	for _, info := range scheduler.ScheduledTasks() {
-		fmt.Println(info.ID, info.Count, info.Running)
+		fmt.Println(info.ID, info.Count, info.Status)
 	}
 
 	info, found := scheduler.Task("report")
 	fmt.Println(info.ID, found)
 
 	// Output:
-	// cleanup 0 false
-	// report 0 false
+	// cleanup 0 idle
+	// report 0 idle
 	// report true
 }
 
@@ -123,4 +123,85 @@ func ExampleWithLogger() {
 	// Output:
 	// level=INFO msg="Task registered" task=report
 	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report
+}
+
+// Health reports whether the scheduler is running with no stalled task, which is what a readiness probe
+// needs. Suspended tasks do not make it unready, and the per-status counts and the failed state store
+// calls are there for dashboards and alerts.
+func ExampleScheduler_Health() {
+	scheduler := s.New()
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error { return nil },
+		s.Every(time.Minute), s.WithID("report"))
+	_ = scheduler.Start(context.Background())
+	defer scheduler.Stop(context.Background())
+
+	health := scheduler.Health()
+	fmt.Println(health.Running, health.Ready(), health.Registered, health.StoreErrors)
+
+	// Output:
+	// true true 1 0
+}
+
+// RunNow starts an existing task immediately, outside its schedule, with the window from the end of its last
+// successful window to now. Pause holds a task without losing its progress, and Resume schedules it again as
+// after downtime.
+func ExampleScheduler_RunNow() {
+	scheduler := s.New()
+	ran := make(chan struct{})
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error {
+		fmt.Println("manual:", inv.Manual())
+		close(ran)
+		return nil
+	}, s.Every(time.Hour), s.WithID("report"))
+	_ = scheduler.Start(context.Background())
+	defer scheduler.Stop(context.Background())
+
+	if err := scheduler.RunNow(context.Background(), "report"); err != nil {
+		fmt.Println(err)
+	}
+	<-ran
+
+	_ = scheduler.Pause(context.Background(), "report")
+	info, _ := scheduler.Task("report")
+	for info.Status == s.StatusRunning { // a task paused during a run reports running until the run ends
+		time.Sleep(time.Millisecond)
+		info, _ = scheduler.Task("report")
+	}
+	fmt.Println(info.Status)
+	_ = scheduler.Resume(context.Background(), "report")
+
+	// Output:
+	// manual: true
+	// paused
+}
+
+// A scheduler runs tasks on schedules and gives each run the window of time it covers. Register tasks, start
+// the scheduler, and stop it with a deadline.
+func ExampleNew() {
+	scheduler := s.New()
+
+	err := scheduler.RegisterTask(
+		func(ctx context.Context, inv *s.Invocation) error {
+			w := inv.Window() // the span of time this run covers
+			fmt.Println("exporting", w.Duration())
+			return nil
+		},
+		s.Every(time.Hour),
+		s.WithID("hourly-export"),
+	)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	if err := scheduler.Start(context.Background()); err != nil {
+		fmt.Println(err)
+		return
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fmt.Println(scheduler.Stop(stopCtx))
+
+	// Output:
+	// <nil>
 }

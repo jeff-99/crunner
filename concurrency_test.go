@@ -400,8 +400,8 @@ func TestInspectQueuedRun(t *testing.T) {
 		synctest.Wait()
 		info, ok := sch.Task("t")
 		assert.True(t, ok)
-		assert.True(t, info.Queued)
-		assert.False(t, info.Running)
+		assert.Equal(t, s.StatusQueued, info.Status)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 		assert.Equal(t, 4, info.Priority)
 		assert.Equal(t, r.t0, info.Window.Start)
 		assert.Equal(t, r.t0.Add(10*time.Second), info.Window.End)
@@ -410,7 +410,7 @@ func TestInspectQueuedRun(t *testing.T) {
 		time.Sleep(14 * time.Second)
 		synctest.Wait()
 		info, _ = sch.Task("t")
-		assert.False(t, info.Queued)
+		assert.NotEqual(t, s.StatusQueued, info.Status)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
@@ -462,7 +462,7 @@ func TestStopDropsQueuedRuns(t *testing.T) {
 		time.Sleep(15 * time.Second)
 		synctest.Wait()
 		info, _ := sch.Task("t")
-		assert.True(t, info.Queued)
+		assert.Equal(t, s.StatusQueued, info.Status)
 
 		assert.NoError(t, sch.Stop(context.Background()))
 		synctest.Wait()
@@ -471,7 +471,7 @@ func TestStopDropsQueuedRuns(t *testing.T) {
 		assert.Zero(t, successes.Load())
 		assert.Zero(t, removed.Load())
 		info, _ = sch.Task("t")
-		assert.False(t, info.Queued)
+		assert.NotEqual(t, s.StatusQueued, info.Status)
 		assert.True(t, info.NextRunTime.IsZero())
 
 		// The window stays uncovered: after a restart the run is skipped for drift and merged into the next one.

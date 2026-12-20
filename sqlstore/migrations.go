@@ -18,6 +18,7 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, statements: func(d Dialect, prefix string) []string { return d.migrationOneStatements(prefix) }},
 	{version: 2, statements: func(d Dialect, prefix string) []string { return d.migrationTwoStatements(prefix) }},
+	{version: 3, statements: func(d Dialect, prefix string) []string { return d.migrationThreeStatements(prefix) }},
 }
 
 func latestVersion() int { return migrations[len(migrations)-1].version }
@@ -30,11 +31,18 @@ func (s *Store) migrate(ctx context.Context) error {
 		return s.checkSchema(ctx)
 	}
 
-	if _, err := s.db.ExecContext(ctx, s.dialect.createMigrationsTable(s.migrationsTable(), s.dialect.timeType)); err != nil {
-		// Several instances can race to create the table; it is fine if it exists now.
-		if _, readErr := s.applied(ctx); readErr != nil {
-			return fmt.Errorf("sqlstore: create migrations table: %w", err)
+	err := s.waitOutContention(ctx, "create migrations table", func() error {
+		_, err := s.db.ExecContext(ctx, s.dialect.createMigrationsTable(s.migrationsTable(), s.dialect.timeType))
+		if err != nil {
+			// Several instances can race to create the table; it is fine if it exists now.
+			if _, readErr := s.applied(ctx); readErr == nil {
+				return nil
+			}
 		}
+		return err
+	})
+	if err != nil {
+		return err
 	}
 
 	applied, err := s.applied(ctx)
@@ -49,16 +57,50 @@ func (s *Store) migrate(ctx context.Context) error {
 		if applied[m.version] {
 			continue
 		}
-		if err := s.apply(ctx, m); err != nil {
-			// Another instance may have applied it first; its version row is then recorded.
-			again, readErr := s.applied(ctx)
-			if readErr == nil && again[m.version] {
-				continue
+		err := s.waitOutContention(ctx, fmt.Sprintf("apply migration %d", m.version), func() error {
+			err := s.apply(ctx, m)
+			if err != nil {
+				// Another instance may have applied it first; its version row is then recorded.
+				if again, readErr := s.applied(ctx); readErr == nil && again[m.version] {
+					return nil
+				}
 			}
-			return fmt.Errorf("sqlstore: apply migration %d: %w", m.version, err)
+			return err
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+const (
+	contentionMinDelay = 10 * time.Millisecond
+	contentionMaxDelay = 250 * time.Millisecond
+)
+
+// waitOutContention runs step until it succeeds. A failure that the dialect classifies as contention with
+// another instance is waited out with a short, growing delay, until the context ends. Any other failure is
+// returned at once.
+func (s *Store) waitOutContention(ctx context.Context, name string, step func() error) error {
+	delay := contentionMinDelay
+	for {
+		err := step()
+		if err == nil {
+			return nil
+		}
+		if !s.dialect.isContention(err) {
+			return fmt.Errorf("sqlstore: %s: %w", name, err)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("sqlstore: %s: waiting for another instance: %w (last error: %v)", name, ctx.Err(), err)
+		case <-timer.C:
+		}
+		delay = min(delay*2, contentionMaxDelay)
+	}
 }
 
 // apply runs one migration and records its version in a single transaction.

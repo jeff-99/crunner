@@ -33,7 +33,7 @@ Creating a store SHALL apply, in order, every schema migration the database has 
 - **THEN** that migration is applied and recorded, and the data already in the tables is kept
 
 ### Requirement: Failing and concurrent migrations
-When a migration fails, construction SHALL return an error and no store, and the failed migration SHALL leave no partial changes. When the database records a migration version that this version of the library does not know, construction SHALL return an error and change nothing. Several stores starting at the same time on the same database SHALL all succeed.
+When a migration fails, construction SHALL return an error and no store, and the failed migration SHALL leave no partial changes. When the database records a migration version that this version of the library does not know, construction SHALL return an error and change nothing. Several stores starting at the same time on the same database SHALL all succeed. A construction that loses a race for the migrations table or for a migration SHALL wait for the other instance to finish, until its context ends, and a failure that is not contention SHALL be returned at once.
 
 #### Scenario: Schema from a newer version
 - **WHEN** a store is created on a database whose migrations table holds a version this library does not know
@@ -41,11 +41,19 @@ When a migration fails, construction SHALL return an error and no store, and the
 
 #### Scenario: No DDL rights
 - **WHEN** a store is created on a database where its tables do not exist and the connection may not create tables
-- **THEN** construction returns an error
+- **THEN** construction returns an error at once, without waiting
 
 #### Scenario: Concurrent startup
 - **WHEN** several stores are created at the same time on an empty database
 - **THEN** every construction succeeds and the schema is created once
+
+#### Scenario: Concurrent startup is reliable
+- **WHEN** five stores are created at the same time on an empty SQLite database, repeated 100 times with a fresh database each time
+- **THEN** every construction in every repetition succeeds
+
+#### Scenario: Contention outlasting the context
+- **WHEN** a store is created while another connection holds the database locked and the context ends before it is released
+- **THEN** construction returns an error wrapping the context's error and naming the step it was waiting for
 
 ### Requirement: Migrations can be skipped
 A store SHALL be creatable without running migrations. In that case construction SHALL only check that the database's schema is current, and SHALL return an error, without changing anything, when a migration is missing.
@@ -130,3 +138,14 @@ Every database call SHALL use the context it was given, so a cancelled or expire
 #### Scenario: Cancelled context
 - **WHEN** state is loaded with a context that is already cancelled
 - **THEN** the load returns an error
+
+### Requirement: Manual flag in the invocation log
+The invocation log SHALL store whether each record belongs to a manual invocation. A migration SHALL add the flag to existing databases, rows stored before it SHALL be kept and read as not manual, and the store SHALL return the flag unchanged.
+
+#### Scenario: Manual record stored
+- **WHEN** a manual invocation's record is saved
+- **THEN** its row in the invocation log is marked manual
+
+#### Scenario: Old rows
+- **WHEN** a database with invocation rows from before the flag is migrated
+- **THEN** the rows are kept and are not marked manual

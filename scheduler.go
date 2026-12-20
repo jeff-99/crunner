@@ -45,10 +45,6 @@ const LevelTrace = slog.Level(-8)
 // skipped for drift and running again. Warnings and errors mark what needs attention (a task that
 // started failing, a suspension, a panic, a failing schedule or state store). Individual runs, repeated
 // failures and repeated skips log at debug, and the scheduler's internals at LevelTrace.
-//
-// Breaking change: this used to take a zerolog.Logger. Wrap a zerolog logger with an existing
-// slog-to-zerolog handler bridge and pass slog.New(handler). Durations are logged with slog.Duration,
-// not as zerolog's numeric milliseconds.
 func WithLogger(logger *slog.Logger) SchedulerOption {
 	return func(o *Scheduler) {
 		if logger == nil {
@@ -238,7 +234,8 @@ func defaultSchedulingOptions() schedulingOptions {
 // one returns. To skip instead ("skip if busy"), use a small MaxDrift such as 1s: an overrun beyond it
 // skips the late run and merges its window into the next one. Register WithSkipCallback to be told, or
 // leave it out to skip silently. Avoid values close to 0, because ordinary timer jitter would then skip
-// runs that were not overrunning.
+// runs that were not overrunning. A value of 0 is valid and skips every run that starts even a nanosecond
+// late.
 func WithMaxDrift(d time.Duration) SchedulingOption {
 	return func(o *schedulingOptions) error {
 		if d < 0 {
@@ -456,6 +453,10 @@ type Scheduler struct {
 	tasks sync.Map
 
 	newTaskCh chan *schedulingUnit
+	// loadRetryCh carries units whose state failed to load back to the main loop once their backoff has elapsed.
+	loadRetryCh chan *schedulingUnit
+	// controlCh carries RunNow, Pause and Resume requests to the main loop.
+	controlCh chan controlRequest
 	tasksIn   chan *schedulingUnit
 	doneCh    chan runResult
 
@@ -488,6 +489,13 @@ type Scheduler struct {
 	seq     uint64
 
 	state atomic.Int32
+
+	// storeErrors counts the failed calls of the state store, and lastStoreErr, with the time it happened, is
+	// the latest of them. They feed Health.
+	storeErrors    atomic.Int64
+	storeErrMu     sync.Mutex
+	lastStoreErr   error
+	lastStoreErrAt time.Time
 }
 
 // TaskInfo is a read-only snapshot of a registered task. Zero times mean "never" or "not applicable".
@@ -495,29 +503,96 @@ type Scheduler struct {
 type TaskInfo struct {
 	ID string
 
+	// Status is what the task is doing; see TaskStatus.
+	Status TaskStatus
+	// Problem is why the task is not being scheduled while its status is StatusStalled: the error of its
+	// schedule or of loading its saved state. It is nil for every other status.
+	Problem error
+
 	// NextRunTime is when the next run is due to start (the expected trigger time, or now when that has
 	// passed). It is zero while the scheduler is not running, while a run executes and when the task's
 	// schedule failed.
 	NextRunTime time.Time
 	// Window is the trigger window of the upcoming run while the task is waiting,
-	// and of the executing run while Running is true.
+	// and of the executing run while its status is StatusRunning.
 	Window Window
 
 	// Stats is the task's run history: counts, last run times and the last error.
 	Stats
 
-	// Running reports whether a run is currently executing.
-	Running bool
-	// Queued reports whether a run is due and waiting for a free slot (see WithMaxConcurrentRuns).
-	// While it is true, NextRunTime is that run's expected trigger time.
-	Queued bool
 	// Priority is the task's priority (see WithPriority).
 	Priority int
 	// Tags are the task's tags (see WithTags). It is a copy: changing it does not affect the scheduler.
 	Tags map[string]string
-	// Suspended reports that the task was suspended after too many consecutive failures and is not
-	// scheduled until it is registered again (see WithMaxConsecutiveFailures).
-	Suspended bool
+}
+
+// TaskStatus is what a registered task is doing. A task has exactly one status; when more than one could
+// apply, the first of running, queued, paused, suspended, stalled, waiting and idle is reported.
+type TaskStatus int
+
+const (
+	// StatusIdle means the task is registered but is not being scheduled, because the scheduler is not
+	// running or the task has not been scheduled yet.
+	StatusIdle TaskStatus = iota
+	// StatusWaiting means the task's next run is scheduled and its timer is pending. A task whose retry is
+	// waiting for its delay is waiting too.
+	StatusWaiting
+	// StatusQueued means a run is due and waits for a free slot (see WithMaxConcurrentRuns). NextRunTime is
+	// then that run's expected trigger time.
+	StatusQueued
+	// StatusRunning means a run is executing.
+	StatusRunning
+	// StatusPaused means the task was paused with Pause and is not scheduled until it is resumed. A task that is
+	// paused while a run executes reports StatusRunning until the run ends.
+	StatusPaused
+	// StatusSuspended means the task was suspended after too many consecutive failures and is not scheduled
+	// until it is registered again (see WithMaxConsecutiveFailures).
+	StatusSuspended
+	// StatusStalled means the task is registered but not scheduled, because computing its next run or loading
+	// its saved state failed; TaskInfo.Problem holds the error. A failed load is retried (see
+	// StateStore), and a failing schedule is asked again when the task is registered again or the
+	// scheduler is restarted.
+	StatusStalled
+)
+
+// String returns "idle", "waiting", "queued", "running", "paused", "suspended" or "stalled".
+func (t TaskStatus) String() string {
+	switch t {
+	case StatusIdle:
+		return "idle"
+	case StatusWaiting:
+		return "waiting"
+	case StatusQueued:
+		return "queued"
+	case StatusRunning:
+		return "running"
+	case StatusPaused:
+		return "paused"
+	case StatusSuspended:
+		return "suspended"
+	case StatusStalled:
+		return "stalled"
+	}
+	return fmt.Sprintf("TaskStatus(%d)", int(t))
+}
+
+// status derives the unit's status. The checks are in order of precedence.
+func (su *schedulingUnit) status() TaskStatus {
+	switch {
+	case su.running:
+		return StatusRunning
+	case su.queued:
+		return StatusQueued
+	case su.paused:
+		return StatusPaused
+	case su.suspended:
+		return StatusSuspended
+	case su.problem != nil:
+		return StatusStalled
+	case !su.nextRun.IsZero():
+		return StatusWaiting
+	}
+	return StatusIdle
 }
 
 // publish builds an immutable snapshot of the unit's state and makes it visible to inspectors.
@@ -535,10 +610,9 @@ func (su *schedulingUnit) publish() {
 			Failed:    m.Failed,
 			LastError: m.LastError,
 		},
-		Running:   su.running,
-		Queued:    su.queued,
-		Priority:  su.options.Priority,
-		Suspended: su.suspended,
+		Status:   su.status(),
+		Problem:  su.problem,
+		Priority: su.options.Priority,
 	}
 	if m.LastRun != nil {
 		info.LastRun = *m.LastRun
@@ -569,6 +643,25 @@ type runResult struct {
 type schedulingUnit struct {
 	task     Task
 	schedule Schedule
+
+	// storeMu makes "the task is still registered, so write its result" and "the task was removed, so delete its
+	// state" exclusive: otherwise a write that has passed the registration check could land after RemoveTask
+	// has deleted the state, and bring it back.
+	storeMu sync.Mutex
+
+	// paused is set by Pause and cleared by Resume, by a start of the scheduler and by replacement. A paused unit
+	// is not scheduled. manual is set while the current invocation was started by RunNow. Both are owned by the
+	// main loop.
+	paused bool
+	manual bool
+
+	// problem is why the unit is not being scheduled: the error of its schedule or of loading its state. It is
+	// nil while the unit is scheduled, and is owned by the main loop.
+	problem error
+
+	// loadFailures counts the failed loads of the unit's saved state in a row; it sets the backoff before the
+	// next attempt. It is owned by the main loop.
+	loadFailures int
 
 	meta    *unitMeta
 	options schedulingOptions
@@ -627,7 +720,15 @@ type schedulingUnit struct {
 	onCompleted CompletedCallback
 }
 
-// New returns an idle scheduler configured by opts. Call Start to begin running registered tasks.
+// New returns an idle scheduler configured by opts. Call Start to begin running registered tasks. A nil
+// option is ignored.
+//
+// Without options the scheduler discards all log output, keeps task progress in memory (see
+// NewMemoryStateStore), has a task timeout of 30 days (WithTaskTimeout), a schedule and state store timeout
+// of one minute (WithScheduleTimeout), an internal queue size of 100 (WithQueueSize), no limit on concurrent
+// runs (WithMaxConcurrentRuns), and suspends a task after 10 consecutive failures
+// (WithMaxConsecutiveFailures). Per task, a run may start up to 30 seconds late before it is skipped
+// (WithMaxDrift) and has no retries (WithRetry).
 func New(opts ...SchedulerOption) *Scheduler {
 	scheduler := &Scheduler{
 		wg:              &sync.WaitGroup{},
@@ -643,7 +744,9 @@ func New(opts ...SchedulerOption) *Scheduler {
 	scheduler.state.Store(stateIdle) // Initialize state
 
 	for _, opt := range opts {
-		opt(scheduler)
+		if opt != nil { // a nil option has nothing to apply, and New has no error to report it with
+			opt(scheduler)
+		}
 	}
 
 	// Channels are created after the options so that their buffer size can be configured.
@@ -652,6 +755,8 @@ func New(opts ...SchedulerOption) *Scheduler {
 	scheduler.maxConsecutiveFailures = max(scheduler.maxConsecutiveFailures, 0)
 	scheduler.tel = newTelemetry(scheduler.tracerProvider, scheduler.meterProvider, scheduler.loggerProvider)
 	scheduler.newTaskCh = make(chan *schedulingUnit, scheduler.queueSize)
+	scheduler.loadRetryCh = make(chan *schedulingUnit, scheduler.queueSize)
+	scheduler.controlCh = make(chan controlRequest, scheduler.queueSize)
 	scheduler.tasksIn = make(chan *schedulingUnit, scheduler.queueSize)
 	scheduler.doneCh = make(chan runResult, scheduler.queueSize)
 
@@ -674,6 +779,10 @@ func (s *Scheduler) RegisterTask(task Task, schedule Schedule, options ...Schedu
 	opts := defaultSchedulingOptions()
 	var optionErrs []error
 	for _, opt := range options {
+		if opt == nil {
+			optionErrs = append(optionErrs, fmt.Errorf("%w: an option must not be nil", ErrInvalidOption))
+			continue
+		}
 		if err := opt(&opts); err != nil {
 			optionErrs = append(optionErrs, fmt.Errorf("%w: %w", ErrInvalidOption, err))
 		}
@@ -761,6 +870,11 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 		return
 	}
 
+	if su.paused {
+		s.trace("Task is paused, not scheduling", slog.String("task", su.ID()))
+		return
+	}
+
 	s.trace("Scheduling task", slog.String("task", su.ID()))
 	// Captured here, on the main loop, so that a timer left over from a previous Start cannot read the context of a later one.
 	schedCtx := s.currentCtx()
@@ -799,6 +913,12 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	} else {
 		triggerWindowEnd = *skippedEnd
 		for err == nil && !triggerWindowEnd.After(now) {
+			// Catching up steps through every missed point on the main loop, which can take very long after a
+			// long outage on a short interval; a stop must not have to wait for it.
+			if schedCtx.Err() != nil {
+				s.trace("Scheduler stopped while catching up", slog.String("task", su.ID()))
+				return
+			}
 			var next time.Time
 			next, err = su.schedule.Next(ctx, triggerWindowStart, &triggerWindowEnd)
 			if err == nil && !next.After(triggerWindowEnd) {
@@ -812,10 +932,17 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 		s.complete(su, CompletedScheduleExhausted)
 		return
 	}
+	if err != nil && schedCtx.Err() != nil {
+		// The scheduler stopped while the schedule was computing, so the error is the cancellation, not a
+		// failure of the schedule. The next Start schedules the task again.
+		s.trace("Scheduler stopped while computing the next run", slog.String("task", su.ID()), slog.Any("error", err))
+		return
+	}
 	if err != nil {
 		s.log(slog.LevelError, "Failed to get next run time from schedule", slog.Any("error", err), slog.String("task", su.ID()), slog.Time("windowStart", triggerWindowStart))
 		s.tel.recordScheduleFailure(schedCtx, su.ID(), err)
 		su.nextRun = time.Time{}
+		su.problem = err
 		su.publish()
 		return
 	}
@@ -851,6 +978,7 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 	su.meta.TriggerWindowStart = triggerWindowStart
 	su.meta.TriggerWindowEnd = triggerWindowEnd
 	su.meta.ExpectedTriggerTime = expectedTriggerTime
+	su.manual = false
 
 	s.startInvocation(ctx, su)
 
@@ -877,7 +1005,19 @@ func (s *Scheduler) scheduleWindow(su *schedulingUnit, skippedEnd *time.Time) {
 
 	s.armTimer(su, schedCtx, fireAfter)
 	su.nextRun = now.Add(fireAfter)
+	su.problem = nil
 	su.publish()
+}
+
+// adopt makes the loop the owner of a unit, scheduling it for the first time in this run of the scheduler.
+func (s *Scheduler) adopt(su *schedulingUnit) {
+	if prev := s.owned[su.ID()]; prev != nil && prev != su {
+		s.release(prev) // superseded by an overwrite
+	}
+	s.owned[su.ID()] = su
+	su.loadFailures = 0 // a new start of the scheduler begins with the shortest backoff
+	su.paused = false   // and ends a pause
+	s.scheduleTask(su)  // Calculate next run time and set timer
 }
 
 // armTimer replaces the unit's timer with one that queues the unit after fireAfter.
@@ -939,7 +1079,7 @@ func (s *Scheduler) startInvocation(ctx context.Context, su *schedulingUnit) {
 // ready queue and starts as soon as a slot is free.
 func (s *Scheduler) processTask(su *schedulingUnit) {
 	s.trace("Processing task", slog.String("task", su.ID()), slog.Time("windowStart", su.meta.TriggerWindowStart), slog.Time("windowEnd", su.meta.TriggerWindowEnd))
-	if su.queued {
+	if su.queued || su.paused {
 		return
 	}
 	now := time.Now()
@@ -948,6 +1088,11 @@ func (s *Scheduler) processTask(su *schedulingUnit) {
 		return
 	}
 
+	s.enqueue(su)
+}
+
+// enqueue puts the unit's due run in the ready queue and starts it as soon as a slot is free.
+func (s *Scheduler) enqueue(su *schedulingUnit) {
 	s.seq++
 	su.seq = s.seq
 	su.queued = true
@@ -975,7 +1120,8 @@ func (s *Scheduler) dropLate(su *schedulingUnit, now time.Time) {
 
 // abandonRetry finalises an invocation whose retry waited in the queue too long: it is not executed, the
 // failure of its last executed attempt is the invocation's final outcome and its window is merged forward.
-// Nothing is recorded: the failed attempt already was.
+// The failed attempt was recorded with the counts from before the invocation, so the final outcome is saved
+// now, together with a record of the retry that did not run.
 func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 	inv, err := su.lastAttemptInv, su.lastAttemptErr
 	s.log(slog.LevelWarn, "Retry dropped: it could not start within MaxDrift", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("attempt", su.attempt))
@@ -984,6 +1130,7 @@ func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 	s.applyOutcome(su, inv.StartedAt(), err)
 	su.nextRun = time.Time{}
 	su.publish()
+	s.record(su, InvocationRecord{Outcome: OutcomeAbandoned, Error: err.Error()})
 
 	s.tel.recordAbandoned(s.currentCtx(), inv, err)
 	if su.onError != nil {
@@ -1223,13 +1370,59 @@ func (s *Scheduler) suspend(su *schedulingUnit, inv *Invocation, err error) {
 
 // restore loads the unit's saved state the first time it is scheduled. It reports false when the load
 // failed: the unit is then left unscheduled, like after a schedule error, and loads again at the next Start.
+// Backoff between attempts to load a task's saved state: one second, doubling up to one minute.
+const (
+	loadRetryMinDelay = time.Second
+	loadRetryMaxDelay = time.Minute
+)
+
+// loadRetryDelay returns the wait after the n-th failed load in a row (n starts at 1).
+func loadRetryDelay(n int) time.Duration {
+	if n > 7 {
+		return loadRetryMaxDelay
+	}
+	return min(loadRetryMinDelay<<(n-1), loadRetryMaxDelay)
+}
+
+// loadFailed handles a failed load of a task's saved state. The task is not scheduled and never falls back
+// to fresh state; the load is tried again after a backoff for as long as the scheduler runs and the task stays
+// registered. The first failure of a series is logged as an error and the repeats at debug level.
+func (s *Scheduler) loadFailed(su *schedulingUnit, err error) {
+	su.loadFailures++
+	delay := loadRetryDelay(su.loadFailures)
+	if su.loadFailures == 1 {
+		s.log(slog.LevelError, "Failed to load task state; the task is not scheduled and the load is retried", slog.Any("error", err), slog.String("task", su.ID()), slog.Duration("retryIn", delay))
+	} else {
+		s.log(slog.LevelDebug, "Failed to load task state again", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("failures", su.loadFailures), slog.Duration("retryIn", delay))
+	}
+	su.nextRun = time.Time{}
+	su.problem = err
+	su.publish()
+
+	// The unit has no run timer while it is not restored, so its timer field holds the retry. release and the
+	// main loop's exit stop it, which cancels the retry on stop, removal and replacement.
+	schedCtx := s.currentCtx()
+	if su.timer != nil {
+		su.timer.Stop()
+	}
+	su.timer = time.AfterFunc(delay, func() {
+		select {
+		case s.loadRetryCh <- su:
+		case <-schedCtx.Done():
+		}
+	})
+}
+
 func (s *Scheduler) restore(ctx context.Context, su *schedulingUnit) bool {
 	state, found, err := s.stateStore.Load(ctx, su.ID())
 	if err != nil {
-		s.log(slog.LevelError, "Failed to load task state; task is not scheduled until the next Start", slog.Any("error", err), slog.String("task", su.ID()))
-		su.nextRun = time.Time{}
-		su.publish()
+		s.storeFailed(ctx, "load", err)
+		s.loadFailed(su, err)
 		return false
+	}
+	if su.loadFailures > 0 {
+		s.log(slog.LevelInfo, "Task state loaded after failed attempts", slog.String("task", su.ID()), slog.Int("failures", su.loadFailures))
+		su.loadFailures = 0
 	}
 	su.restored = true
 	if !found {
@@ -1269,6 +1462,13 @@ func timeOrZero(t *time.Time) time.Time {
 // record passes the unit's state and the record of a run or skip to the store. A failure is logged and
 // the unit carries on from memory.
 func (s *Scheduler) record(su *schedulingUnit, run InvocationRecord) {
+	su.storeMu.Lock()
+	defer su.storeMu.Unlock()
+	if !s.isRegistered(su) {
+		s.trace("Result of a removed or replaced task is not saved", slog.String("task", su.ID()))
+		return
+	}
+
 	m := su.meta
 	state := TaskState{
 		TaskID:       su.ID(),
@@ -1288,12 +1488,14 @@ func (s *Scheduler) record(su *schedulingUnit, run InvocationRecord) {
 	run.ID = su.invocationID
 	run.Attempt = su.attempt
 	run.Tags = maps.Clone(su.options.Tags)
+	run.Manual = su.manual
 	run.Window = Window{Start: m.TriggerWindowStart, End: m.TriggerWindowEnd}
 	run.ExpectedAt = m.ExpectedTriggerTime
 
 	ctx, cancel := withOptionalTimeout(s.currentCtx(), s.scheduleTimeout)
 	defer cancel()
 	if err := s.stateStore.Record(ctx, state, run); err != nil {
+		s.storeFailed(ctx, "record", err)
 		s.log(slog.LevelError, "Failed to save task state", slog.Any("error", err), slog.String("task", su.ID()))
 	}
 }
@@ -1348,6 +1550,10 @@ func (s *Scheduler) handleRetry(r runResult) {
 		return
 	}
 	s.record(su, InvocationRecord{Outcome: OutcomeFailed, Error: r.err.Error(), Annotations: r.annotations, StartedAt: r.start, FinishedAt: r.finished})
+	if su.paused && !su.manual {
+		s.trace("Task paused, its retry is not scheduled", slog.String("task", su.ID()))
+		return
+	}
 
 	su.lastAttemptInv = r.inv
 	su.lastAttemptErr = r.err
@@ -1435,6 +1641,7 @@ func (s *Scheduler) mainLoop() {
 		select {
 		case <-s.doneCh:
 		case <-s.tasksIn:
+		case <-s.loadRetryCh:
 		default:
 			drained = true
 		}
@@ -1455,6 +1662,7 @@ func (s *Scheduler) mainLoop() {
 			u.nextRun = time.Time{}
 			u.running = false
 			u.queued = false
+			u.problem = nil // a stopped scheduler schedules nothing, so no task is stalled; the next start tries again
 			u.publish()
 		}
 		s.queue = nil
@@ -1469,18 +1677,21 @@ func (s *Scheduler) mainLoop() {
 			s.trace("Mainloop: Context canceled, shutting down")
 			return // Exit loop
 
-		// Case 2: New task registration or reschedule request (from RegisterTask or rescheduling after execution)
+		// Case 2: first scheduling of a task, requested by RegisterTask and by Start
 		case receivedUnit := <-s.newTaskCh:
 			// Check if the received unit is still the one registered for its ID.
 			if currentVal, ok := s.tasks.Load(receivedUnit.ID()); ok {
 				if currentUnit, isUnit := currentVal.(*schedulingUnit); isUnit && currentUnit == receivedUnit {
 					// Only schedule if the received unit is the currently registered one.
 					s.trace("Mainloop: Received schedule/reschedule request", slog.String("task", receivedUnit.ID()))
-					if prev := owned[receivedUnit.ID()]; prev != nil && prev != receivedUnit {
-						release(prev) // superseded by an overwrite
+					prev := owned[receivedUnit.ID()]
+					if prev == receivedUnit {
+						// Start and RegisterTask can both ask for the first scheduling of a task. Scheduling it twice
+						// would arm a second timer and run a window twice.
+						s.trace("Mainloop: Duplicate schedule request, task is already scheduled", slog.String("task", receivedUnit.ID()))
+						continue
 					}
-					owned[receivedUnit.ID()] = receivedUnit
-					s.scheduleTask(receivedUnit) // Calculate next run time and set timer
+					s.adopt(receivedUnit)
 				} else {
 					// Task was overwritten before this schedule request was processed.
 					s.trace("Mainloop: Received schedule request for overwritten task, ignoring", slog.String("task", receivedUnit.ID()))
@@ -1488,6 +1699,19 @@ func (s *Scheduler) mainLoop() {
 			} else {
 				// Task was removed before this schedule request was processed.
 				s.trace("Mainloop: Received schedule request for removed task, ignoring", slog.String("task", receivedUnit.ID()))
+			}
+
+		// Case 2a: RunNow, Pause and Resume
+		case req := <-s.controlCh:
+			req.reply <- s.handleControl(req)
+
+		// Case 2b: the backoff after a failed load of a task's saved state has elapsed
+		case retryUnit := <-s.loadRetryCh:
+			if s.isRegistered(retryUnit) && owned[retryUnit.ID()] == retryUnit && !retryUnit.restored {
+				s.trace("Mainloop: Retrying the load of a task's saved state", slog.String("task", retryUnit.ID()))
+				s.scheduleTask(retryUnit)
+			} else {
+				s.trace("Mainloop: Load retry for a removed or replaced task, ignoring", slog.String("task", retryUnit.ID()))
 			}
 
 		// Case 3: A task run finished
@@ -1570,10 +1794,11 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop cancels the scheduler and waits for running tasks until they return or ctx is done. When ctx
-// ends first, Stop returns an error wrapping ctx.Err(); the tasks that are still running are abandoned
-// and the scheduler only becomes idle (and startable again) once they have returned. Pass
-// context.Background() to wait without a bound.
+// Stop cancels the scheduler and waits for its main loop and for running tasks until they return or ctx is
+// done. When ctx ends first, Stop returns an error wrapping ctx.Err(); the work that is still running is
+// abandoned: nothing new starts, and the scheduler stays in the stopping state, in which Start returns an
+// error, until that work has returned and the scheduler becomes idle and startable again. Another call of
+// Stop in the meantime waits for the same shutdown. Pass context.Background() to wait without a bound.
 func (s *Scheduler) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1622,12 +1847,14 @@ func (s *Scheduler) beginStop() (<-chan struct{}, error) {
 	}
 	s.tel.stopObserving()
 
-	// mainLoop stops all timers on exit; once it is done nothing adds to wg any more.
-	<-s.loopDone
-
 	drained := make(chan struct{})
 	s.drained = drained
+	loopDone := s.loopDone
 	go func() {
+		// The wait for the loop is here, not under lifecycleMu, so that it is bounded by the callers' contexts
+		// like the wait for the tasks: the loop can be stuck in user code, for example a Schedule.Next that
+		// ignores its context. mainLoop stops all timers on exit; once it is done nothing adds to wg any more.
+		<-loopDone
 		s.wg.Wait()
 		// Idle is published before drained closes so a caller released by drained can Start at once.
 		s.state.Store(stateIdle)
@@ -1643,6 +1870,57 @@ func snapshot(su *schedulingUnit) TaskInfo {
 	info := *su.info.Load()
 	info.Tags = maps.Clone(info.Tags)
 	return info
+}
+
+// Health is a snapshot of the scheduler's condition, for a readiness probe or an alert. See Scheduler.Health.
+type Health struct {
+	// Running reports whether the scheduler has been started and is not stopping.
+	Running bool
+	// Registered is the number of registered tasks.
+	Registered int
+	// Statuses is the number of registered tasks in each status. A status without tasks is absent.
+	Statuses map[TaskStatus]int
+	// StoreErrors is the number of state store calls (load, record and delete) that failed since the
+	// scheduler was created.
+	StoreErrors int64
+	// LastStoreError is the error of the latest failed state store call, and LastStoreErrorAt when it
+	// happened; they are nil and zero until a call fails.
+	LastStoreError   error
+	LastStoreErrorAt time.Time
+}
+
+// Ready reports whether the scheduler is running and no task is stalled. Suspended and paused tasks do not
+// make it unready: they are outcomes the host asked for, not failures of the scheduler.
+func (h Health) Ready() bool {
+	return h.Running && h.Statuses[StatusStalled] == 0
+}
+
+// Health returns a snapshot of the scheduler's condition. It is safe to call from any goroutine and does not
+// wait for the scheduler's main loop.
+func (s *Scheduler) Health() Health {
+	h := Health{
+		Running:     s.state.Load() == stateRunning,
+		Statuses:    map[TaskStatus]int{},
+		StoreErrors: s.storeErrors.Load(),
+	}
+	s.tasks.Range(func(key, value interface{}) bool {
+		h.Registered++
+		h.Statuses[snapshot(value.(*schedulingUnit)).Status]++
+		return true
+	})
+	s.storeErrMu.Lock()
+	h.LastStoreError, h.LastStoreErrorAt = s.lastStoreErr, s.lastStoreErrAt
+	s.storeErrMu.Unlock()
+	return h
+}
+
+// storeFailed counts a failed state store call and remembers its error for Health.
+func (s *Scheduler) storeFailed(ctx context.Context, operation string, err error) {
+	s.storeErrors.Add(1)
+	s.storeErrMu.Lock()
+	s.lastStoreErr, s.lastStoreErrAt = err, time.Now()
+	s.storeErrMu.Unlock()
+	s.tel.recordStoreError(ctx, operation)
 }
 
 // ScheduledTasks returns a snapshot of every registered task, ordered by ID.
@@ -1669,9 +1947,10 @@ func (s *Scheduler) Task(id string) (TaskInfo, bool) {
 // store, using ctx for the deletion. An unknown ID returns an error wrapping ErrTaskNotFound. When the
 // deletion fails, the task is still removed and the returned error wraps the store's error.
 //
-// Removing a task discards its progress: to stop a process and resume later, call Stop instead. A run
-// of the task that finishes at the very moment of removal can still write its state back, which a later
-// registration of the same ID would then resume from.
+// Removing a task discards its progress: to stop a process and resume later, call Stop instead. Once
+// the task is unregistered nothing of it is written to the store any more: a run that is executing when the
+// task is removed still finishes and calls its callbacks, but its result is not saved, and a write that is
+// already in progress completes before the state is deleted.
 func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	taskValue, loaded := s.tasks.LoadAndDelete(id)
 	if !loaded {
@@ -1696,7 +1975,13 @@ func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.stateStore.Delete(ctx, id); err != nil {
+	// Holding the unit's store lock, a result that is being written finishes before the state is deleted, and
+	// one that has not started finds the task unregistered and is not written at all.
+	su.storeMu.Lock()
+	err := s.stateStore.Delete(ctx, id)
+	su.storeMu.Unlock()
+	if err != nil {
+		s.storeFailed(ctx, "delete", err)
 		s.log(slog.LevelError, "Failed to delete task state", slog.Any("error", err), slog.String("task", id))
 		return fmt.Errorf("crunner: delete state of task %s: %w", id, err)
 	}

@@ -62,7 +62,7 @@ Saved state SHALL take precedence over NotBefore. A backfilling task with saved 
 - **THEN** its first run has window [-80s, -70s)
 
 ### Requirement: Failed load
-When loading a task's saved state fails, the scheduler SHALL log the error and SHALL NOT schedule the task, and its snapshot SHALL report no next run time. The scheduler SHALL NOT fall back to fresh state. The load SHALL be retried the next time the scheduler is started. The load is bounded by the schedule timeout, which a store is expected to respect through its context.
+When loading a task's saved state fails, the scheduler SHALL log the error and SHALL NOT schedule the task, and its snapshot SHALL report no next run time. The scheduler SHALL NOT fall back to fresh state. While the scheduler is running and the task stays registered, the scheduler SHALL retry the load with exponential backoff, starting at one second and doubling up to one minute, and SHALL schedule the task from its saved state as soon as a load succeeds. A stop, a removal or a replacement of the task SHALL cancel a pending retry. The load is bounded by the schedule timeout, which a store is expected to respect through its context.
 
 #### Scenario: Load error keeps the task unscheduled
 - **WHEN** the store returns an error loading a backfilling task's state
@@ -73,8 +73,28 @@ When loading a task's saved state fails, the scheduler SHALL log the error and S
 - **WHEN** the store recovers and the scheduler is stopped and started again
 - **THEN** the task's state is loaded and it is scheduled from its saved covered-until point
 
+#### Scenario: Recovered without restart
+- **GIVEN** a running scheduler and a task whose state failed to load
+- **WHEN** the store recovers
+- **THEN** within one minute the task is scheduled from its saved covered-until point without a Start or a registration
+
+#### Scenario: Backoff between attempts
+- **GIVEN** a store whose Load fails every time
+- **WHEN** a task is registered on a running scheduler and 10 minutes pass
+- **THEN** the store receives loads at about 0s, 1s, 3s, 7s, 15s, 31s, 63s, 123s and then once a minute, and the task never runs
+
+#### Scenario: Retry cancelled by removal
+- **GIVEN** a task whose state failed to load and whose retry is pending
+- **WHEN** the task is removed
+- **THEN** no further load is attempted for it
+
+#### Scenario: Retry cancelled by stop
+- **GIVEN** a task whose state failed to load and whose retry is pending
+- **WHEN** the scheduler is stopped
+- **THEN** no further load is attempted until the next Start
+
 ### Requirement: Recording runs and skips
-After each attempt of a registered task, and after each invocation skipped for drift, the scheduler SHALL pass the task's state and a record of that attempt to the store in a single call, so that a store can save both atomically. For an attempt that is retried, the state passed SHALL be unchanged by that attempt: covered-until, counts, run times and last error SHALL only change with an invocation's final outcome. Results of tasks that are no longer registered SHALL NOT be recorded.
+After each attempt of a registered task, after each invocation skipped for drift, and after a retry that was dropped in the ready queue, the scheduler SHALL pass the task's state and a record of that attempt to the store in a single call, so that a store can save both atomically. For an attempt that is retried, the state passed SHALL be unchanged by that attempt: covered-until, counts, run times and last error SHALL only change with an invocation's final outcome. For a retry that was dropped, the state passed SHALL include the invocation's final outcome, the failure of its last executed attempt. Results of tasks that are no longer registered SHALL NOT be recorded.
 
 #### Scenario: Successful run recorded
 - **WHEN** a task's run for window [0s, 10s) succeeds
@@ -92,8 +112,18 @@ After each attempt of a registered task, and after each invocation skipped for d
 - **WHEN** a task with count 4 and a retry policy fails its first attempt for window [0s, 10s) and succeeds on its second
 - **THEN** the store first receives state with count 4 and unchanged covered-until together with a failed record for attempt 1, and then state with count 5 and covered-until 10s together with a success record for attempt 2, both records with the same invocation ID
 
+#### Scenario: Dropped retry recorded
+- **GIVEN** a scheduler with a maximum of 1 concurrent run, and a task with a count of 4 and a retry policy whose first attempt for window [0s, 10s) failed at 10s
+- **WHEN** its retry waits in the ready queue beyond MaxDrift and is dropped
+- **THEN** the store receives state with count 5, failed count incremented and the failure's error text, together with an abandoned record for attempt 2 of the same invocation and window
+
+#### Scenario: Dropped retry reaching a run limit
+- **GIVEN** a task with a maximum of 1 run whose first attempt failed and whose retry is dropped in the queue
+- **WHEN** the task completes
+- **THEN** the store holds a count of 1, so that registering the task again after a restart completes it again without running it
+
 ### Requirement: Invocation record contents
-An invocation record SHALL describe one attempt and SHALL contain the task ID, the task's tags, the invocation ID, the attempt number, the window start and end, the expected trigger time, the outcome (success, error or skipped), the error text for errors, the annotations made during the attempt, and the start and finish times of an executed attempt or the time a skip was decided. A skipped invocation SHALL be recorded with attempt number 1.
+An invocation record SHALL describe one attempt and SHALL contain the task ID, the task's tags, the invocation ID, the attempt number, the window start and end, the expected trigger time, the outcome (success, error, skipped or abandoned), the error text for errors, the annotations made during the attempt, and the start and finish times of an executed attempt or the time a skip was decided. A skipped invocation SHALL be recorded with attempt number 1. A retry that was dropped before it started SHALL be recorded with the outcome abandoned, the attempt number it would have had, the error text of the failure that became the invocation's final outcome, and neither a start nor a finish time.
 
 #### Scenario: Error record
 - **WHEN** a task with tag `tenant_id=t1`, invoked for window [0s, 10s), starts at 10s, annotates `export_id=x-123` and fails at 12s with error "boom"
@@ -107,6 +137,10 @@ An invocation record SHALL describe one attempt and SHALL contain the task ID, t
 - **WHEN** a task's first attempt for window [0s, 10s) fails at 12s and its retry starts at 14s and succeeds at 15s
 - **THEN** the second record has the same invocation ID and window as the first, attempt 2, expected trigger time 10s, outcome success, start 14s and finish 15s
 
+#### Scenario: Abandoned record
+- **WHEN** a task's first attempt for window [0s, 10s) fails with error "boom" and its retry is dropped in the ready queue
+- **THEN** a record with the same invocation ID and window, attempt 2, outcome abandoned, error text "boom" and no start or finish time is recorded
+
 ### Requirement: Failed save
 When the store fails to record a run or skip, the scheduler SHALL log the error and keep scheduling the task from its in-memory state.
 
@@ -115,7 +149,7 @@ When the store fails to record a run or skip, the scheduler SHALL log the error 
 - **THEN** the error is logged and the task's next window starts at the end of the successful window
 
 ### Requirement: Removal deletes saved state
-Removing a task SHALL unregister it and then delete its saved state from the store, using the caller's context. When the deletion fails, RemoveTask SHALL return an error wrapping the store's error, and the task SHALL remain removed. A run of the task that finishes at the moment of removal MAY write its state back to the store.
+Removing a task SHALL unregister it and then delete its saved state from the store, using the caller's context. When the deletion fails, RemoveTask SHALL return an error wrapping the store's error, and the task SHALL remain removed. After a task has been unregistered, no state or record of that task SHALL be written to the store, including the result of a run that was executing when the task was removed, so that the deletion is not undone.
 
 #### Scenario: Removed task starts fresh
 - **WHEN** a task with saved state is removed and later registered again under the same ID
@@ -129,6 +163,16 @@ Removing a task SHALL unregister it and then delete its saved state from the sto
 - **WHEN** a task is removed and the store fails to delete its state
 - **THEN** RemoveTask returns an error wrapping the store's error, and the task is no longer registered and its removed callback is called
 
+#### Scenario: Run finishing during removal
+- **GIVEN** a task whose run is executing
+- **WHEN** the task is removed and the run then finishes
+- **THEN** no state or record for that run reaches the store, and the store holds no state for the task
+
+#### Scenario: Write racing a removal
+- **GIVEN** a store whose Record call blocks after the scheduler has decided to write a task's result
+- **WHEN** RemoveTask is called for that task and the blocked write is then released
+- **THEN** after RemoveTask returns the store holds no state for the task
+
 ### Requirement: Replacement continues from saved state
 Replacing a task by registering another task under the same ID SHALL NOT delete its saved state. The replacement SHALL be scheduled as a new registration and so SHALL load that state when it is first scheduled, continuing from the replaced task's last recorded progress with its counts restored. A run of the replaced task that was still in flight SHALL be dropped and its window run again.
 
@@ -140,3 +184,32 @@ Replacing a task by registering another task under the same ID SHALL NOT delete 
 #### Scenario: Replacement while running
 - **WHEN** an interval task of 10 seconds has run successfully for windows [0s, 10s) and [10s, 20s), and is replaced at 25s by a task with the same ID and schedule
 - **THEN** the replacement's first run has window [20s, 30s) and its snapshot reports count 2
+
+### Requirement: Store calls may be concurrent
+The scheduler SHALL call a state store from more than one goroutine: loading and recording from its main loop and deleting from the goroutine that calls RemoveTask. A state store SHALL be safe for concurrent use, SHALL honour the context it is given, and SHALL return promptly when that context ends. The default in-memory store SHALL be safe for concurrent use.
+
+#### Scenario: Delete concurrent with Record
+- **WHEN** a task is removed while another task's result is being recorded, with the race detector enabled
+- **THEN** no data race is reported in the in-memory store
+
+#### Scenario: Store honours cancellation
+- **WHEN** a store call does not return before its context ends
+- **THEN** the scheduler treats the call as failed when the store returns the context's error, and does not wait beyond the context for a store that respects it
+
+### Requirement: Delivery guarantee
+The scheduler SHALL provide at-least-once execution per window: a window that has not been saved as covered SHALL run again after a restart or a re-registration with the same store. A running scheduler SHALL continue from its own progress when a save fails, so a failed save has no effect until the scheduler is replaced. Because each window starts where the last saved window ended, a window that runs again after a restart MAY overlap a range that already ran. Invocation records MAY be missing after a failed save, and a retried save MAY write a record again.
+
+#### Scenario: A failed save does not change a running scheduler
+- **GIVEN** a task whose first run for window [0s, 10s) succeeded but whose state could not be saved
+- **WHEN** its next run starts on the same scheduler
+- **THEN** its window is [10s, 20s)
+
+#### Scenario: Window repeats after a restart following a failed save
+- **GIVEN** a task whose run for window [10s, 20s) succeeded but whose state could not be saved, after a save of covered-until 10s
+- **WHEN** a new scheduler with the same store registers the task
+- **THEN** its first window starts at 10s and overlaps the window that already ran
+
+#### Scenario: Window repeats after a crash
+- **GIVEN** a task that finished a run but whose process ended before the result was saved
+- **WHEN** the task is registered again with the same ID and store
+- **THEN** it runs again for the window that was not saved as covered
