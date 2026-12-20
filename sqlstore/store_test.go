@@ -476,3 +476,29 @@ func TestConcurrentStartupIsReliableOnSQLite(t *testing.T) {
 		}
 	}
 }
+
+func TestAbandonedInvocationIsStored(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, fx fixture) {
+		store, db := newStore(t, fx)
+		inv := crunner.InvocationRecord{
+			TaskID:     "t",
+			ID:         "inv-1",
+			Attempt:    2,
+			Window:     crunner.Window{Start: at(10, 0), End: at(20, 0)},
+			ExpectedAt: at(20, 0),
+			Outcome:    crunner.OutcomeAbandoned,
+			Error:      "boom",
+		}
+		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", Count: 1, Failed: 1}, inv))
+
+		var outcome, errText string
+		var attempt int
+		var started, finished any
+		require.NoError(t, db.QueryRow("SELECT outcome, error, attempt, started_at, finished_at FROM crunner_invocations WHERE invocation_id = 'inv-1'").Scan(&outcome, &errText, &attempt, &started, &finished))
+		assert.Equal(t, "abandoned", outcome)
+		assert.Equal(t, "boom", errText)
+		assert.Equal(t, 2, attempt)
+		assert.Nil(t, started, "nothing ran, so there is no start time")
+		assert.Nil(t, finished, "nothing ran, so there is no finish time")
+	})
+}

@@ -40,9 +40,14 @@ const (
 	OutcomeFailed
 	// OutcomeSkipped means the invocation was skipped because it would have started more than MaxDrift late.
 	OutcomeSkipped
+	// OutcomeAbandoned means a retry of the invocation was dropped before it started, because it waited in the
+	// ready queue longer than the task's MaxDrift allows. Nothing ran for this attempt: the failure of the
+	// invocation's last executed attempt is its final outcome. A store that switches over Outcome must
+	// handle this value.
+	OutcomeAbandoned
 )
 
-// String returns "succeeded", "failed" or "skipped".
+// String returns "succeeded", "failed", "skipped" or "abandoned".
 func (o Outcome) String() string {
 	switch o {
 	case OutcomeSucceeded:
@@ -51,12 +56,15 @@ func (o Outcome) String() string {
 		return "failed"
 	case OutcomeSkipped:
 		return "skipped"
+	case OutcomeAbandoned:
+		return "abandoned"
 	}
 	return fmt.Sprintf("Outcome(%d)", int(o))
 }
 
-// InvocationRecord describes one executed attempt or one invocation skipped for drift. A store may write
-// it to a log.
+// InvocationRecord describes one executed attempt, one invocation skipped for drift, or one retry that was
+// dropped before it started (OutcomeAbandoned, which has no start or finish time). A store may write it to a
+// log.
 type InvocationRecord struct {
 	TaskID string
 	Tags   map[string]string
@@ -80,7 +88,8 @@ type InvocationRecord struct {
 }
 
 // StateStore saves the progress of tasks so that they resume from their last successful window after a
-// restart or a re-registration, and receives a record of every invocation.
+// restart or a re-registration, and receives a record of every invocation. A store must handle every
+// Outcome, including OutcomeAbandoned.
 //
 // Delivery is at-least-once: a crash between a run finishing and Record returning, or a failed Record,
 // makes the window run again, so tasks should be idempotent per window. Calls are made on the scheduler's

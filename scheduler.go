@@ -987,7 +987,8 @@ func (s *Scheduler) dropLate(su *schedulingUnit, now time.Time) {
 
 // abandonRetry finalises an invocation whose retry waited in the queue too long: it is not executed, the
 // failure of its last executed attempt is the invocation's final outcome and its window is merged forward.
-// Nothing is recorded: the failed attempt already was.
+// The failed attempt was recorded with the counts from before the invocation, so the final outcome is saved
+// now, together with a record of the retry that did not run.
 func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 	inv, err := su.lastAttemptInv, su.lastAttemptErr
 	s.log(slog.LevelWarn, "Retry dropped: it could not start within MaxDrift", slog.Any("error", err), slog.String("task", su.ID()), slog.Int("attempt", su.attempt))
@@ -996,6 +997,7 @@ func (s *Scheduler) abandonRetry(su *schedulingUnit) {
 	s.applyOutcome(su, inv.StartedAt(), err)
 	su.nextRun = time.Time{}
 	su.publish()
+	s.record(su, InvocationRecord{Outcome: OutcomeAbandoned, Error: err.Error()})
 
 	s.tel.recordAbandoned(s.currentCtx(), inv, err)
 	if su.onError != nil {

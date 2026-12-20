@@ -517,5 +517,6 @@ func TestOutcomeString(t *testing.T) {
 	assert.Equal(t, "succeeded", s.OutcomeSucceeded.String())
 	assert.Equal(t, "failed", s.OutcomeFailed.String())
 	assert.Equal(t, "skipped", s.OutcomeSkipped.String())
+	assert.Equal(t, "abandoned", s.OutcomeAbandoned.String())
 	assert.Equal(t, "Outcome(7)", s.Outcome(7).String())
 }

@@ -266,6 +266,8 @@ func outcomeText(o crunner.Outcome) string {
 		return "failed"
 	case crunner.OutcomeSkipped:
 		return "skipped"
+	case crunner.OutcomeAbandoned:
+		return "abandoned"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(o))
 	}

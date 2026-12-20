@@ -192,7 +192,10 @@ of being skipped.
 - When no retry fits, the invocation fails as in 5.5: its window is merged into the next one, with no skip
   callback.
 - A retry that waits in the queue (`WithMaxConcurrentRuns`) beyond MaxDrift measured from the window end is
-  dropped, not skipped; the last attempt's failure is the final outcome.
+  dropped, not skipped; the last attempt's failure is the final outcome. The scheduler saves that final
+  outcome (counts, covered-until point, last error) and records the retry that did not run with the outcome
+  `abandoned`, the attempt number it would have had and no start or finish time, so a run limit reached this
+  way survives a restart.
 - `Stop`, removal or replacement during a backoff drops the retry. After a restart the window is covered by
   a new invocation (new ID, attempt 1).
 - Each attempt has its own span and record; `inv.ID()` is shared by all attempts, `inv.Attempt()` counts
