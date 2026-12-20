@@ -20,6 +20,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Environment variables of the container-backed tests (PostgreSQL and SQL Server):
+//
+//	CRUNNER_TEST_NO_DOCKER=1   skip them, as does `go test -short`
+//	CRUNNER_REQUIRE_DOCKER=1   fail instead of skipping when a container cannot be started; CI sets it
+//
+// Without either variable the tests run when Docker is available and are skipped when it is not.
+
 // fixture is one database under test. open returns a connection to a new, empty database; limited returns
 // a connection to a new empty database whose user may not create tables, or nil when that is not set up.
 type fixture struct {
@@ -116,9 +123,27 @@ func (c *container) start(t *testing.T, run func(ctx context.Context) (string, f
 		}
 	})
 	if c.err != nil {
-		t.Skipf("container is not available: %v", c.err)
+		failOrSkip(t, "container is not available: %v", c.err)
 	}
 	return c.dsn
+}
+
+// reporter is the part of testing.TB that failOrSkip uses, so that it can be tested with a fake.
+type reporter interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Skipf(format string, args ...any)
+}
+
+// failOrSkip reports that a container could not be started: as a failure when CRUNNER_REQUIRE_DOCKER is set,
+// so that CI cannot pass without having run the container-backed tests, and otherwise as a skip.
+func failOrSkip(t reporter, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("CRUNNER_REQUIRE_DOCKER") != "" {
+		t.Fatalf(format, args...)
+		return
+	}
+	t.Skipf(format, args...)
 }
 
 func withDatabase(t *testing.T, dsn, name string) string {

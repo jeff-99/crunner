@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -555,9 +557,29 @@ func TestNothingConfiguredIsHarmless(t *testing.T) {
 	})
 }
 
-// This is the only test that installs global providers: the OpenTelemetry globals delegate to the first
-// provider ever set, so a second installation would not be picked up.
+const globalProvidersChild = "CRUNNER_GLOBAL_PROVIDERS_CHILD"
+
+// The OpenTelemetry globals delegate to the first provider ever set in a process, so a test that installs
+// them cannot run twice, or after another test that installed them. It runs in its own process: the parent
+// re-executes the test binary for this test only and checks that the child passed, which makes the test
+// repeatable (-count above 1) and independent of the other tests.
 func TestGlobalProvidersAreTheDefault(t *testing.T) {
+	if os.Getenv(globalProvidersChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGlobalProvidersAreTheDefault$", "-test.v")
+		cmd.Env = append(os.Environ(), globalProvidersChild+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("the child process failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "--- PASS: TestGlobalProvidersAreTheDefault") {
+			t.Fatalf("the child process did not run the test:\n%s", out)
+		}
+		return
+	}
+	globalProvidersAreTheDefault(t)
+}
+
+func globalProvidersAreTheDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newOtel()
 		w := newWindowLog()
