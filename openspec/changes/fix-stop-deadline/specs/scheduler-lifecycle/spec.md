@@ -35,6 +35,11 @@ Stopping a running scheduler SHALL cancel the scheduler context, stop all pendin
 - **WHEN** Start and a second Stop with a short context are called
 - **THEN** Start returns an error at once and the second Stop returns when its own context ends
 
+#### Scenario: Timed-out Stop leaves the scheduler stopping
+- **GIVEN** Stop has returned a timeout error because a task or a schedule is still running
+- **WHEN** nothing new is started, and a second Stop with a longer context is called
+- **THEN** the scheduler stays stopping until the remaining work returns, no task is scheduled or started in the meantime, and the second Stop waits for the same drain and returns no error once the scheduler is idle
+
 #### Scenario: Idle after draining
 - **GIVEN** Stop has returned a timeout error
 - **WHEN** the remaining task finally returns

@@ -22,6 +22,8 @@ The main loop checks the scheduler context only between events. While it runs `S
 - **Keep the state machine.** The scheduler stays in the stopping state until the goroutine marks it idle, so `Start` returns its existing error and concurrent `Stop` calls get the same `drained` channel, as they do now for running tasks.
 - **Document the contract on `Schedule`.** `Next` receives a context that is cancelled when the scheduler stops or the schedule timeout elapses; implementations must watch it. The change cannot enforce this.
 
+- **A timed-out `Stop` does not abandon anything.** It has already cancelled the scheduler context, so nothing new starts, and the drain goroutine keeps waiting in the background. A later `Stop` joins the same drain through the existing `drained` channel. Work that ignores cancellation cannot be killed and keeps the scheduler stopping until it returns.
+
 ## Risks / Trade-offs
 
 - [A stuck `Schedule.Next` leaves the scheduler stopping forever, so it can never be started again] → The same already holds for a task that ignores its context, and `Stop` now at least returns on time with an error saying so. The documentation names the requirement.
