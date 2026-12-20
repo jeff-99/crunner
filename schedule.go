@@ -17,6 +17,11 @@ import (
 // window. It is never the time a run actually started, so windows stay on the schedule's grid.
 // After a run is cancelled for drift, Next may be called several times in a row, each time with
 // the previous result, until the returned time is in the future.
+//
+// Next runs on the scheduler's main loop and receives a context that is cancelled when the scheduler
+// stops and, if a schedule timeout is set, after that timeout. An implementation must return promptly when
+// the context is cancelled. A call that does not return keeps the main loop busy, so Stop returns an
+// error when its own context ends, and the scheduler only becomes idle again once the call has returned.
 type Schedule interface {
 	Next(ctx context.Context, schedulingStart time.Time, lastRun *time.Time) (time.Time, error)
 }

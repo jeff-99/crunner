@@ -1577,10 +1577,11 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop cancels the scheduler and waits for running tasks until they return or ctx is done. When ctx
-// ends first, Stop returns an error wrapping ctx.Err(); the tasks that are still running are abandoned
-// and the scheduler only becomes idle (and startable again) once they have returned. Pass
-// context.Background() to wait without a bound.
+// Stop cancels the scheduler and waits for its main loop and for running tasks until they return or ctx is
+// done. When ctx ends first, Stop returns an error wrapping ctx.Err(); the work that is still running is
+// abandoned: nothing new starts, and the scheduler stays in the stopping state, in which Start returns an
+// error, until that work has returned and the scheduler becomes idle and startable again. Another call of
+// Stop in the meantime waits for the same shutdown. Pass context.Background() to wait without a bound.
 func (s *Scheduler) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1629,12 +1630,14 @@ func (s *Scheduler) beginStop() (<-chan struct{}, error) {
 	}
 	s.tel.stopObserving()
 
-	// mainLoop stops all timers on exit; once it is done nothing adds to wg any more.
-	<-s.loopDone
-
 	drained := make(chan struct{})
 	s.drained = drained
+	loopDone := s.loopDone
 	go func() {
+		// The wait for the loop is here, not under lifecycleMu, so that it is bounded by the callers' contexts
+		// like the wait for the tasks: the loop can be stuck in user code, for example a Schedule.Next that
+		// ignores its context. mainLoop stops all timers on exit; once it is done nothing adds to wg any more.
+		<-loopDone
 		s.wg.Wait()
 		// Idle is published before drained closes so a caller released by drained can Start at once.
 		s.state.Store(stateIdle)
