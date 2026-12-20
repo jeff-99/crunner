@@ -91,10 +91,19 @@ type InvocationRecord struct {
 // restart or a re-registration, and receives a record of every invocation. A store must handle every
 // Outcome, including OutcomeAbandoned.
 //
-// Delivery is at-least-once: a crash between a run finishing and Record returning, or a failed Record,
-// makes the window run again, so tasks should be idempotent per window. Calls are made on the scheduler's
-// main loop with a context bounded by the schedule timeout (Load, Record) or by the caller (Delete); a
-// store must be fast and respect its context, because a slow store delays every task.
+// Delivery is at-least-once: a window that was not saved as covered runs again after a restart or a
+// re-registration with the same store. That happens after a crash between a run finishing and Record
+// returning, and after a failed Record followed by a restart before a later Record succeeds. A running
+// scheduler continues from its own progress when a Record fails, so a failed Record changes nothing until the
+// scheduler is replaced. Because each window starts where the last saved window ended, the first window
+// after such a restart can overlap a range that already ran: tasks should be idempotent for a range of time,
+// not only for one invocation. Invocation records can be missing after a failed Record, and a retried
+// Record can write a record again.
+//
+// Calls are made from more than one goroutine: Load and Record from the scheduler's main loop, and Delete from
+// the goroutine that calls RemoveTask, so a store must be safe for concurrent use. The context of Load and
+// Record is bounded by the schedule timeout and the context of Delete is the caller's. A store must return
+// promptly when its context ends, because a slow store delays every task: the main loop waits for each call.
 type StateStore interface {
 	// Load returns the saved state of a task, and false when there is none.
 	Load(ctx context.Context, taskID string) (state TaskState, found bool, err error)
@@ -106,7 +115,8 @@ type StateStore interface {
 }
 
 // MemoryStateStore is the default StateStore. It keeps each task's latest state in memory and no run log,
-// so it never grows beyond one entry per task ID and is lost when the process exits.
+// so it never grows beyond one entry per task ID and is lost when the process exits. It is safe for
+// concurrent use. Create it with NewMemoryStateStore; the zero value is not usable.
 type MemoryStateStore struct {
 	mu     sync.Mutex
 	states map[string]TaskState

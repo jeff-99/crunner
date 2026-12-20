@@ -18,6 +18,13 @@ import (
 // After a run is cancelled for drift, Next may be called several times in a row, each time with
 // the previous result, until the returned time is in the future.
 //
+// The scheduler calls Next repeatedly: for the next window, to step through missed points after a skip, and
+// to find the deadline of a retry. It never calls it concurrently for one task, but may call it from
+// different goroutines over the task's life. An implementation must therefore be deterministic and free of
+// side effects, so that the same arguments give the same result, and must return a time after the
+// reference time, or an error. A time that is not after it is reported as an error and the task is not
+// scheduled; ErrNoMoreRuns ends the schedule normally.
+//
 // Next runs on the scheduler's main loop and receives a context that is cancelled when the scheduler
 // stops and, if a schedule timeout is set, after that timeout. An implementation must return promptly when
 // the context is cancelled. A call that does not return keeps the main loop busy, so Stop returns an

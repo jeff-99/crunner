@@ -238,7 +238,8 @@ func defaultSchedulingOptions() schedulingOptions {
 // one returns. To skip instead ("skip if busy"), use a small MaxDrift such as 1s: an overrun beyond it
 // skips the late run and merges its window into the next one. Register WithSkipCallback to be told, or
 // leave it out to skip silently. Avoid values close to 0, because ordinary timer jitter would then skip
-// runs that were not overrunning.
+// runs that were not overrunning. A value of 0 is valid and skips every run that starts even a nanosecond
+// late.
 func WithMaxDrift(d time.Duration) SchedulingOption {
 	return func(o *schedulingOptions) error {
 		if d < 0 {
@@ -708,7 +709,15 @@ type schedulingUnit struct {
 	onCompleted CompletedCallback
 }
 
-// New returns an idle scheduler configured by opts. Call Start to begin running registered tasks.
+// New returns an idle scheduler configured by opts. Call Start to begin running registered tasks. A nil
+// option is ignored.
+//
+// Without options the scheduler discards all log output, keeps task progress in memory (see
+// NewMemoryStateStore), has a task timeout of 30 days (WithTaskTimeout), a schedule and state store timeout
+// of one minute (WithScheduleTimeout), an internal queue size of 100 (WithQueueSize), no limit on concurrent
+// runs (WithMaxConcurrentRuns), and suspends a task after 10 consecutive failures
+// (WithMaxConsecutiveFailures). Per task, a run may start up to 30 seconds late before it is skipped
+// (WithMaxDrift) and has no retries (WithRetry).
 func New(opts ...SchedulerOption) *Scheduler {
 	scheduler := &Scheduler{
 		wg:              &sync.WaitGroup{},
@@ -724,7 +733,9 @@ func New(opts ...SchedulerOption) *Scheduler {
 	scheduler.state.Store(stateIdle) // Initialize state
 
 	for _, opt := range opts {
-		opt(scheduler)
+		if opt != nil { // a nil option has nothing to apply, and New has no error to report it with
+			opt(scheduler)
+		}
 	}
 
 	// Channels are created after the options so that their buffer size can be configured.
@@ -756,6 +767,10 @@ func (s *Scheduler) RegisterTask(task Task, schedule Schedule, options ...Schedu
 	opts := defaultSchedulingOptions()
 	var optionErrs []error
 	for _, opt := range options {
+		if opt == nil {
+			optionErrs = append(optionErrs, fmt.Errorf("%w: an option must not be nil", ErrInvalidOption))
+			continue
+		}
 		if err := opt(&opts); err != nil {
 			optionErrs = append(optionErrs, fmt.Errorf("%w: %w", ErrInvalidOption, err))
 		}

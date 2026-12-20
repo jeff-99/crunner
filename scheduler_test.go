@@ -2218,3 +2218,23 @@ func TestRegisterTaskReportsEveryInvalidOption(t *testing.T) {
 	assert.ErrorContains(t, err, "success callback must not be nil")
 	assert.ErrorContains(t, err, "maxRuns must be > 0")
 }
+
+func TestNilSchedulingOptionIsRejected(t *testing.T) {
+	task := func(context.Context, *s.Invocation) error { return nil }
+	scheduler := s.New()
+
+	err := scheduler.RegisterTask(task, s.Every(time.Second), s.WithID("t"), nil, s.WithPriority(1))
+	assert.ErrorIs(t, err, s.ErrInvalidOption)
+	assert.Empty(t, scheduler.ScheduledTasks(), "no task is stored")
+
+	err = scheduler.RegisterTask(nil, s.Every(time.Second), nil)
+	assert.ErrorIs(t, err, s.ErrInvalidOption)
+	assert.ErrorIs(t, err, s.ErrInvalidTask, "reported together with the other problem")
+}
+
+func TestNilSchedulerOptionIsIgnored(t *testing.T) {
+	assert.NotPanics(t, func() {
+		scheduler := s.New(nil, s.WithQueueSize(7), nil)
+		assert.NotNil(t, scheduler)
+	})
+}
