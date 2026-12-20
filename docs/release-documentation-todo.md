@@ -47,6 +47,5 @@ These are tasks inside the OpenSpec changes, listed here so they are not forgott
 
 - [ ] `StateStore`, `Schedule` and defaults contracts (`document-store-and-schedule-contracts`)
 - [ ] `RunNow`, `Pause`, `Resume` and the interval-grid note (`add-run-now-and-pause`)
-- [ ] `Drain` versus `Stop` (`add-drain-stop`)
 - [ ] `Health`, `TaskInfo.Problem` and a readiness-probe example (`add-scheduler-health`)
 - [ ] `OutcomeAbandoned` (`persist-abandoned-retries`)
