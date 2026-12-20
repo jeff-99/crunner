@@ -64,6 +64,7 @@ type telemetry struct {
 	runs     metric.Int64Counter
 	retries  metric.Int64Counter
 	skips    metric.Int64Counter
+	storeErr metric.Int64Counter
 	duration metric.Float64Histogram
 	drift    metric.Float64Histogram
 
@@ -95,6 +96,7 @@ func newTelemetry(tp trace.TracerProvider, mp metric.MeterProvider, lp log.Logge
 	t.runs, _ = t.meter.Int64Counter("crunner.task.runs", metric.WithUnit("{run}"), metric.WithDescription("Finished invocations by outcome, counted once at their final outcome."))
 	t.retries, _ = t.meter.Int64Counter("crunner.task.retries", metric.WithUnit("{retry}"), metric.WithDescription("Retries scheduled after a failed attempt."))
 	t.skips, _ = t.meter.Int64Counter("crunner.task.skips", metric.WithUnit("{run}"), metric.WithDescription("Runs skipped because they started too late."))
+	t.storeErr, _ = t.meter.Int64Counter("crunner.store.errors", metric.WithUnit("{error}"), metric.WithDescription("Failed state store calls by operation (load, record or delete)."))
 	t.duration, _ = t.meter.Float64Histogram("crunner.task.run.duration", metric.WithUnit("s"), metric.WithDescription("Duration of task attempts."))
 	t.drift, _ = t.meter.Float64Histogram("crunner.task.run.drift", metric.WithUnit("s"), metric.WithDescription("How late each invocation started after its expected trigger time, measured at its first attempt."))
 	t.registered, _ = t.meter.Int64ObservableGauge("crunner.tasks.registered", metric.WithUnit("{task}"), metric.WithDescription("Registered tasks."))
@@ -116,10 +118,10 @@ func (t *telemetry) observe(s *Scheduler) {
 		infos := s.ScheduledTasks()
 		var active, queued int64
 		for _, info := range infos {
-			if info.Running {
+			switch info.Status {
+			case StatusRunning:
 				active++
-			}
-			if info.Queued {
+			case StatusQueued:
 				queued++
 			}
 		}
@@ -222,6 +224,11 @@ func (t *telemetry) endRun(ctx context.Context, span trace.Span, inv *Invocation
 func (t *telemetry) recordAbandoned(ctx context.Context, inv *Invocation, err error) {
 	t.runs.Add(ctx, 1, metric.WithAttributes(taskAttr(inv.TaskID()), attribute.String("crunner.run.outcome", "error")))
 	t.emit(ctx, log.SeverityError, "Task execution failed", runAttrs(inv, err)...)
+}
+
+// recordStoreError counts one failed state store call.
+func (t *telemetry) recordStoreError(ctx context.Context, operation string) {
+	t.storeErr.Add(ctx, 1, metric.WithAttributes(attribute.String("operation", operation)))
 }
 
 func (t *telemetry) recordSkip(ctx context.Context, inv *Invocation) {

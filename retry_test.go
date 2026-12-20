@@ -418,7 +418,7 @@ func TestRetriedAttemptsDoNotCountForSuspension(t *testing.T) {
 		synctest.Wait()
 		assert.Len(t, l.runs(), 4)
 		info, _ := sch.Task("t")
-		assert.False(t, info.Suspended)
+		assert.NotEqual(t, s.StatusSuspended, info.Status)
 		assert.Equal(t, 1, info.Failed)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})

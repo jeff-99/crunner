@@ -60,7 +60,7 @@ func TestSuccessResetsFailureCount(t *testing.T) {
 		synctest.Wait()
 		assert.Zero(t, sus.count(), "9 failures, a success, then 9 failures never reach the limit")
 		info, _ := sch.Task("t")
-		assert.False(t, info.Suspended)
+		assert.NotEqual(t, s.StatusSuspended, info.Status)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
@@ -85,7 +85,7 @@ func TestSkipsDoNotCountTowardSuspension(t *testing.T) {
 		synctest.Wait()
 		assert.Len(t, skips.get(), 1)
 		info, _ := sch.Task("t")
-		assert.False(t, info.Suspended, "two failures and a skip are not three failures")
+		assert.NotEqual(t, s.StatusSuspended, info.Status, "two failures and a skip are not three failures")
 
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
@@ -120,11 +120,11 @@ func TestCaughtUpTaskIsSuspended(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, []windowRun{{0, sec(10), sec(10)}, {0, sec(20), sec(20)}, {0, sec(30), sec(30)}}, w.runs())
 		info, _ := sch.Task("t")
-		assert.True(t, info.Suspended)
+		assert.Equal(t, s.StatusSuspended, info.Status)
 		assert.Equal(t, 3, info.Failed)
 		assert.EqualError(t, info.LastError, "boom")
 		assert.True(t, info.NextRunTime.IsZero())
-		assert.False(t, info.Running)
+		assert.NotEqual(t, s.StatusRunning, info.Status)
 
 		if assert.Equal(t, 1, sus.count()) {
 			assert.Equal(t, "t", sus.ids[0])
@@ -173,7 +173,7 @@ func TestSuspendedTaskStaysSuspendedAcrossStopAndStart(t *testing.T) {
 		synctest.Wait()
 		assert.Len(t, w.runs(), 1)
 		info, _ := sch.Task("t")
-		assert.True(t, info.Suspended)
+		assert.Equal(t, s.StatusSuspended, info.Status)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
@@ -235,7 +235,7 @@ func TestResumeSuspendedBackfillByRegistration(t *testing.T) {
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		info, _ := sch.Task("bf")
-		assert.True(t, info.Suspended)
+		assert.Equal(t, s.StatusSuspended, info.Status)
 		before := len(w.runs())
 
 		mustRegister(t, sch, okTask(w), every(10*time.Second), bf...)
@@ -247,7 +247,7 @@ func TestResumeSuspendedBackfillByRegistration(t *testing.T) {
 			assert.Equal(t, sec(-90), runs[before].end)
 		}
 		info, _ = sch.Task("bf")
-		assert.False(t, info.Suspended)
+		assert.NotEqual(t, s.StatusSuspended, info.Status)
 		assert.NoError(t, sch.Stop(context.Background()))
 	})
 }
@@ -260,11 +260,11 @@ func TestResumeSuspendedCaughtUpTaskByRegistration(t *testing.T) {
 		time.Sleep(25 * time.Second)
 		synctest.Wait()
 		info, _ := sch.Task("t")
-		assert.False(t, info.Suspended)
+		assert.NotEqual(t, s.StatusSuspended, info.Status)
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		info, _ = sch.Task("t")
-		assert.True(t, info.Suspended)
+		assert.Equal(t, s.StatusSuspended, info.Status)
 
 		// Registered again at 35s: the first window covers the failed span from the start.
 		before := len(w.runs())
@@ -288,7 +288,7 @@ func TestRestartResumesSuspendedTask(t *testing.T) {
 		time.Sleep(12 * time.Second)
 		synctest.Wait()
 		info, _ := a.Task("t")
-		assert.True(t, info.Suspended)
+		assert.Equal(t, s.StatusSuspended, info.Status)
 		assert.NoError(t, a.Stop(context.Background()))
 
 		b := start(t, s.WithStateStore(store), s.WithMaxConsecutiveFailures(1))
@@ -296,7 +296,7 @@ func TestRestartResumesSuspendedTask(t *testing.T) {
 		time.Sleep(time.Second)
 		synctest.Wait()
 		info, _ = b.Task("t")
-		assert.False(t, info.Suspended)
+		assert.NotEqual(t, s.StatusSuspended, info.Status)
 		assert.Len(t, w.runs(), 2)
 		assert.NoError(t, b.Stop(context.Background()))
 	})

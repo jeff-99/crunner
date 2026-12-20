@@ -39,6 +39,7 @@ func TestSnapshotsReadWhileRunsComplete(t *testing.T) {
 						assert.Equal(t, id, info.ID)
 					}
 					_ = sch.ScheduledTasks()
+					_ = sch.Health()
 					time.Sleep(time.Millisecond)
 				}
 			}()

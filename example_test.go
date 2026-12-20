@@ -24,15 +24,15 @@ func ExampleScheduler_ScheduledTasks() {
 	_ = scheduler.RegisterTask(task, s.Every(time.Hour), s.WithID("cleanup"))
 
 	for _, info := range scheduler.ScheduledTasks() {
-		fmt.Println(info.ID, info.Count, info.Running)
+		fmt.Println(info.ID, info.Count, info.Status)
 	}
 
 	info, found := scheduler.Task("report")
 	fmt.Println(info.ID, found)
 
 	// Output:
-	// cleanup 0 false
-	// report 0 false
+	// cleanup 0 idle
+	// report 0 idle
 	// report true
 }
 
@@ -123,4 +123,21 @@ func ExampleWithLogger() {
 	// Output:
 	// level=INFO msg="Task registered" task=report
 	// level=TRACE msg="Scheduler not running, task registered but not scheduled yet" task=report
+}
+
+// Health reports whether the scheduler is running with no stalled task, which is what a readiness probe
+// needs. Suspended tasks do not make it unready, and the per-status counts and the failed state store
+// calls are there for dashboards and alerts.
+func ExampleScheduler_Health() {
+	scheduler := s.New()
+	_ = scheduler.RegisterTask(func(ctx context.Context, inv *s.Invocation) error { return nil },
+		s.Every(time.Minute), s.WithID("report"))
+	_ = scheduler.Start(context.Background())
+	defer scheduler.Stop(context.Background())
+
+	health := scheduler.Health()
+	fmt.Println(health.Running, health.Ready(), health.Registered, health.StoreErrors)
+
+	// Output:
+	// true true 1 0
 }
