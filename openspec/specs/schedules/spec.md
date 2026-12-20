@@ -41,7 +41,7 @@ The library SHALL provide an interval schedule, constructed with `Every(interval
 - **THEN** the task keeps running every 10 seconds
 
 ### Requirement: Cron schedule
-The library SHALL provide a cron schedule, constructed with `Cron(spec, options...)` and returned as the concrete `CronSchedule` type or an error. It is built from a standard 5-field cron expression or, with the seconds option, a 6-field expression with seconds, including `@` descriptors, and is evaluated in the time zone given by the location option. The schedule SHALL expose the expression, the location and the seconds setting it was built from as exported fields. When no location option is given, or it is nil, the local time zone SHALL be used. Every next-run computation, including the first run of a task, SHALL evaluate the expression in that time zone. A `CRON_TZ=` or `TZ=` prefix in the expression SHALL set the time zone when no location option is given. A prefix combined with a location option SHALL be rejected with an error.
+The library SHALL provide a cron schedule, constructed with `Cron(spec, options...)` and returned as the concrete `CronSchedule` type or an error. It is built from a standard 5-field cron expression or, with the seconds option, a 6-field expression with seconds, including `@` descriptors, and is evaluated in the time zone given by the location option. The schedule SHALL expose the expression, the location and the seconds setting it was built from as exported fields. When no location option is given, or it is nil, the local time zone SHALL be used. Every next-run computation, including the first run of a task, SHALL evaluate the expression in that time zone. A `CRON_TZ=` or `TZ=` prefix in the expression SHALL set the time zone when no location option is given. A prefix combined with a location option SHALL be rejected with an error. A prefix without a time zone name, or without an expression after it, SHALL be rejected with an error. An expression that can never match a time, such as 31 February, SHALL be rejected with an error. Computing the next run SHALL return an error, not the zero time, when no matching time exists.
 
 #### Scenario: Valid expression
 - **WHEN** a cron schedule is created from `*/5 * * * *`
@@ -82,6 +82,22 @@ The library SHALL provide a cron schedule, constructed with `Cron(spec, options.
 #### Scenario: Prefix and location option conflict
 - **WHEN** a cron schedule is created from `CRON_TZ=Asia/Tokyo 0 9 * * *` with location `America/New_York`
 - **THEN** an error is returned and no schedule is created
+
+#### Scenario: Prefix without an expression
+- **WHEN** a cron schedule is created from `CRON_TZ=UTC`, from `TZ=UTC`, or from `CRON_TZ=UTC ` with only spaces after the prefix
+- **THEN** an error is returned and nothing panics
+
+#### Scenario: Prefix without a time zone name
+- **WHEN** a cron schedule is created from `CRON_TZ= 0 9 * * *`
+- **THEN** an error is returned
+
+#### Scenario: Expression that never matches
+- **WHEN** a cron schedule is created from `0 0 31 2 *`
+- **THEN** an error is returned and no schedule is created
+
+#### Scenario: Leap day is accepted
+- **WHEN** a cron schedule is created from `0 0 29 2 *`
+- **THEN** a schedule is returned and its next run is the next 29 February
 
 ### Requirement: Schedule computation timeout
 Each call that computes a task's next run time SHALL receive a context that is cancelled when the scheduler stops or after the scheduler's schedule timeout, which defaults to 1 minute. A schedule timeout of zero or less SHALL mean the context is only cancelled when the scheduler stops.
@@ -131,3 +147,18 @@ A schedule SHALL be able to signal that it has no further runs by returning a de
 #### Scenario: Other schedule errors unchanged
 - **WHEN** a schedule returns any other error
 - **THEN** the error is logged and the task is not scheduled again
+
+### Requirement: Schedule implementations
+A schedule's Next SHALL be deterministic for the same arguments and free of side effects, because the scheduler calls it repeatedly: for the next window, to catch up after a skip, and to find a retry's deadline. It SHALL return a time after the reference time or an error, SHALL tolerate being called again with the same or later arguments, and SHALL return promptly when its context is cancelled. The scheduler SHALL NOT call Next concurrently for one task, but MAY call it from different goroutines over the task's lifetime.
+
+#### Scenario: Repeated calls give the same result
+- **WHEN** a schedule's Next is called twice with the same arguments
+- **THEN** both calls return the same time
+
+#### Scenario: Schedule that does not advance
+- **WHEN** a schedule returns a time that is not after the reference time while the scheduler is catching up
+- **THEN** the scheduler treats it as an error, logs it and does not schedule the task
+
+#### Scenario: Cancelled context
+- **WHEN** a schedule's Next receives a context that has been cancelled because the scheduler was stopped
+- **THEN** it returns promptly

@@ -1,7 +1,7 @@
 # task-retries Specification
 
 ## Purpose
-TBD - created by archiving change add-task-retry-policy. Update Purpose after archive.
+Defines how a task retries a failed attempt within one invocation: the retry policy, the invocations and attempts that result, the retry budget set by MaxDrift and the schedule, and how retries behave during backfill.
 
 ## Requirements
 

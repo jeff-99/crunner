@@ -181,3 +181,14 @@ A task SHALL have an integer priority set at registration, defaulting to 0, wher
 #### Scenario: Replacement takes the new priority
 - **WHEN** a task registered with priority 1 is replaced by a registration with the same ID and priority 7
 - **THEN** the task's priority is 7
+
+### Requirement: Nil options are rejected
+RegisterTask SHALL reject a nil scheduling option with an error matching ErrInvalidOption instead of panicking, and SHALL report it together with any other detected problem.
+
+#### Scenario: Nil option
+- **WHEN** RegisterTask is called with a nil option among valid ones
+- **THEN** an error matching ErrInvalidOption is returned and no task is stored
+
+#### Scenario: Nil option with another problem
+- **WHEN** RegisterTask is called with a nil option and a nil task
+- **THEN** the returned error matches both ErrInvalidOption and ErrInvalidTask

@@ -67,11 +67,11 @@ A scheduler SHALL accept an optional suspend callback at construction. When a ta
 - **THEN** Stop returns only after the callback has returned
 
 ### Requirement: Suspended tasks in snapshots
-A task snapshot SHALL report whether the task is suspended. A suspended task SHALL report no next run time and no queued or running run.
+A task snapshot SHALL report the status suspended for a suspended task. A suspended task SHALL report no next run time.
 
 #### Scenario: Snapshot of a suspended task
 - **WHEN** a suspended task is inspected
-- **THEN** its snapshot reports suspended, no next run time, and its counts and last error
+- **THEN** its snapshot reports the status suspended, no next run time, and its counts and last error
 
 ### Requirement: Resuming by registration
 Registering a task under the ID of a suspended task SHALL replace it with a new registration that is not suspended and has a consecutive failure count of 0. The new registration SHALL take its first window from the state store's saved progress, so its first window covers the span that failed.
