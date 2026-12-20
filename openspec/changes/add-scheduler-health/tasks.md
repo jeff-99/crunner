@@ -18,4 +18,4 @@
 
 ## 4. Documentation and integration
 
-- [ ] 4.1 Document `TaskStatus`, `TaskInfo.Problem`, `Health` and how to build a readiness probe from `Ready()` in the doc comments, add an `Example`, and add the migration from the three booleans to the proposal's table in the migration guide; verify `go vet ./...` and `go test -race ./...` pass (high counts with `-skip /5_days`)
+- [x] 4.1 Document `TaskStatus`, `TaskInfo.Problem`, `Health` and how to build a readiness probe from `Ready()` in the doc comments, add an `Example`, and add the migration from the three booleans to the proposal's table in the migration guide; verify `go vet ./...` and `go test -race ./...` pass (high counts with `-skip /5_days`)

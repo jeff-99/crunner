@@ -1,1 +1,12 @@
 /coverage.out
+
+# Local tooling; not part of the library
+/.agents/
+
+# Database files that the sample program and the SQLite tests can leave behind
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

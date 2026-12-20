@@ -174,3 +174,34 @@ func ExampleScheduler_RunNow() {
 	// manual: true
 	// paused
 }
+
+// A scheduler runs tasks on schedules and gives each run the window of time it covers. Register tasks, start
+// the scheduler, and stop it with a deadline.
+func ExampleNew() {
+	scheduler := s.New()
+
+	err := scheduler.RegisterTask(
+		func(ctx context.Context, inv *s.Invocation) error {
+			w := inv.Window() // the span of time this run covers
+			fmt.Println("exporting", w.Duration())
+			return nil
+		},
+		s.Every(time.Hour),
+		s.WithID("hourly-export"),
+	)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	if err := scheduler.Start(context.Background()); err != nil {
+		fmt.Println(err)
+		return
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fmt.Println(scheduler.Stop(stopCtx))
+
+	// Output:
+	// <nil>
+}

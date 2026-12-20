@@ -18,7 +18,7 @@
 - [ ] 3.2 Implement the reconciler against a fake scheduler (register, replace, remove, untouched), and verify tests for add, change, remove, disable and unchanged-while-running
 - [ ] 3.3 Implement last-good retention and surfacing of reload errors, and verify tests for a bad edit keeping the previous version
 - [ ] 3.4 Implement reload triggers (poll, SIGHUP, control request) with a configurable interval, and verify tests with a fake clock and a real temporary directory
-- [ ] 3.5 Map jobs to scheduler options (`catch_up`, jitter, bounds, max runs, `@reboot`, `at`) once the dependent library changes are available, and verify with `testing/synctest` tests that windows, backfill and skips match the library's behaviour
+- [ ] 3.5 Map jobs to scheduler options (`catch_up`, jitter, bounds, max runs, `@reboot`, `at`) using `Scheduler.RunNow` for `crunnerctl run` (a rejected run, `ErrRunRejected`, becomes the "already running" answer) and leaving `jitter` until the library has it, and verify with `testing/synctest` tests that windows, backfill and skips match the library's behaviour
 
 ## 4. Exec handler
 

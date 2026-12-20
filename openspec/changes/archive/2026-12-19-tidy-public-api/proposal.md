@@ -2,7 +2,7 @@
 
 ## Why
 
-crunner's public API still has rough edges left over from its extraction out of datahub-engine, and the features added since then followed the existing patterns instead of fixing them:
+crunner's public API still has rough edges left over from its early development, and the features added since then followed the existing patterns instead of fixing them:
 - `New` returns the `Scheduler` interface, and `SchedulerOption` is `func(*internalScheduler)`, which puts an unexported type in a public signature. Every method added to `Scheduler` breaks anyone who implements it, for example in a mock.
 - Schedules are built with `WithCronSchedule` and `WithIntervalSchedule`. These look like functional options but aren't. They return the unexported `cronSchedule` and `intervalSchedule` types, which callers can't name, while `At` returns the bare `Schedule` interface.
 - `ParseCron` leaks `github.com/robfig/cron/v3`'s `cron.Schedule` into the public API.

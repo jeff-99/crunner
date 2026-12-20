@@ -45,10 +45,6 @@ const LevelTrace = slog.Level(-8)
 // skipped for drift and running again. Warnings and errors mark what needs attention (a task that
 // started failing, a suspension, a panic, a failing schedule or state store). Individual runs, repeated
 // failures and repeated skips log at debug, and the scheduler's internals at LevelTrace.
-//
-// Breaking change: this used to take a zerolog.Logger. Wrap a zerolog logger with an existing
-// slog-to-zerolog handler bridge and pass slog.New(handler). Durations are logged with slog.Duration,
-// not as zerolog's numeric milliseconds.
 func WithLogger(logger *slog.Logger) SchedulerOption {
 	return func(o *Scheduler) {
 		if logger == nil {

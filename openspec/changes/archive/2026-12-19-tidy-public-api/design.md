@@ -77,6 +77,6 @@ Logging (`WithLogger`, `WithSummaryInterval`) is changed by `replace-zerolog-wit
 
 - [Exported `CronSchedule` fields can be changed without re-parsing, so a changed copy no longer describes what it computes] → The doc comment says so. The scheduler's stored copy is unaffected, so scheduling stays correct.
 - [Making options fallible changes when a problem is detected, not which registrations are rejected] → The existing `TestRegisterTaskValidation` cases must pass unchanged, including the "all problems together" case.
-- [A large mechanical diff across the library, `sqlstore`, tests and examples, and in datahub-engine and `add-cron-daemon`] → One PR with the migration table, so no half-migrated API ships.
+- [A large mechanical diff across the library, `sqlstore`, tests and examples, and in downstream projects and `add-cron-daemon`] → One PR with the migration table, so no half-migrated API ships.
 - [Ordering with the logging changes] → This change is rebased after them, and the rebase conflicts are mechanical.
 - [The cron prefix conflict is the only behaviour change, and callers that relied on the prefix winning will now get an error at construction] → The error is raised at `Cron`, before registration, names both time zones, and appears in the migration table.

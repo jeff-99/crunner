@@ -12,7 +12,7 @@ crunner's trigger-window semantics (backfill, drift skipping, non-overlapping ru
 - Each run's trigger metadata is exposed to the job as `CRUNNER_*` environment variables and as templates in arguments and environment values. `on_success`, `on_error` and `on_skip` hooks are handlers too and see the same variables.
 - Add a control socket and a `crunnerctl` client: `list`, `status`, `run` (manual run), `reload`, and offline `validate`; the daemon also supports `--check`.
 - Persist job state across restarts with a file-backed state store (one JSON file per job) shipped with the daemon, a single-instance lock, systemd readiness notification, and an example unit file.
-- The daemon and its TOML dependency live in a separate Go module so the root `crunner` library stays standard-library only.
+- The daemon and its TOML dependency live in a separate Go module so the root `crunner` library does not take on the daemon's dependencies.
 - No changes to the library API or behaviour.
 
 ## Capabilities
@@ -29,5 +29,6 @@ crunner's trigger-window semantics (backfill, drift skipping, non-overlapping ru
 - New code: `cmd/crunnerd`, `cmd/crunnerctl`, and supporting packages in a nested module (e.g. `daemon/`), a systemd unit file, an example config, packaging notes.
 - New dependency: a TOML parser, in the nested module only.
 - No breaking API changes.
-- Depends on these other proposed changes, which must land first: `add-state-store` (restart continuity and catch-up), `add-run-now` (manual runs via `crunnerctl run`, the `Manual` flag), `add-schedule-jitter` (`jitter`), `add-concurrency-limit` (`max_concurrent_jobs`), `add-run-limits` (`not_after`, `max_runs`) and `add-one-time-schedule` (`at`, `@reboot`).
+- Library features it builds on, which the library now has: a `StateStore` (restart continuity and catch-up), `Scheduler.RunNow` and `Invocation.Manual` (manual runs via `crunnerctl run`), `WithMaxConcurrentRuns` (`max_concurrent_jobs`), `WithMaxRuns` and `WithNotAfter` (`max_runs`, `not_after`), `At` (`at`, `@reboot`), `Pause` and `Resume`, and `Scheduler.Health`.
+- Still missing from the library: schedule jitter (`jitter`), which needs its own library change first.
 - Relates to `add-multi-language-sidecar`: a later change can let language clients register handlers with the daemon over the same protocol.

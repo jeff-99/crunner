@@ -368,11 +368,11 @@ retry policy, callbacks, telemetry and state store, and counts in its statistics
 
 | Question | Where to look |
 |---|---|
-| Was a window skipped? | `outcome = 'skipped'` rows; `crunner.task.skips`; skip callback; warn log "Task run skipped due to excessive drift" |
+| Was a window skipped? | `outcome = 'skipped'` rows; `crunner.task.skips`; skip callback; warn log "Task run skipped due to excessive drift" for the first skip of a series (later ones log at debug) and info "Task runs again after skips" |
 | How long was the task unable to run? | `skipped_at - expected_at` on the skip row, or the next run's window length |
 | What did a run cover? | `inv.Window()`, or `window_start`/`window_end` on the record |
-| Is a backfill in progress? | Runs whose `window_end` is far before `started_at` (`expected_at` is set to the start time, so it will not show it), many runs per second for one task; trace log "Task is backfilling" |
-| Which attempts made up an invocation? | `invocation_id` and `attempt` on the records; `crunner.invocation.*` span attributes; `crunner.task.retries`; warn log "Task attempt failed; retrying" |
+| Is a backfill in progress? | Runs whose `window_end` is far before `started_at` (`expected_at` is set to the start time, so it will not show it), many runs per second for one task; info logs "Task backfilling" and "Task caught up" |
+| Which attempts made up an invocation? | `invocation_id` and `attempt` on the records; `crunner.invocation.*` span attributes; `crunner.task.retries`; debug log "Task attempt failed; retrying" |
 | Is the task late? | `crunner.task.run.drift`. **Does not show backfill lag**: backfilling windows have expected time = now. |
 
 Known gaps (current behaviour, not guarantees):

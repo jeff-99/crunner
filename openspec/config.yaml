@@ -1,8 +1,7 @@
 schema: spec-driven
 
 context: |
-  crunner is a small, in-process Go task scheduler library (module github.com/jeff-99/crunner),
-  extracted from the datahub-engine project to be open-sourced.
+  crunner is a small, in-process Go task scheduler library (module github.com/jeff-99/crunner).
   Its distinguishing feature is Airflow-style trigger windows: every run receives the time window
   it covers, with backfill of past windows and skipping of runs that start too late (MaxDrift).
   Goal: harden it and close the most relevant gaps with go-co-op/gocron v2, while keeping the
