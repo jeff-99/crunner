@@ -520,3 +520,46 @@ func TestOutcomeString(t *testing.T) {
 	assert.Equal(t, "abandoned", s.OutcomeAbandoned.String())
 	assert.Equal(t, "Outcome(7)", s.Outcome(7).String())
 }
+
+// blockingRecordStore blocks its first Record call, after announcing it, until release is closed.
+type blockingRecordStore struct {
+	*s.MemoryStateStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingRecordStore) Record(ctx context.Context, state s.TaskState, run s.InvocationRecord) error {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.MemoryStateStore.Record(ctx, state, run)
+}
+
+func TestWriteRacingARemovalDoesNotBringTheStateBack(t *testing.T) {
+	store := &blockingRecordStore{
+		MemoryStateStore: s.NewMemoryStateStore(),
+		entered:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	sch := s.New(s.WithStateStore(store))
+	assert.NoError(t, sch.Start(context.Background()))
+	assert.NoError(t, sch.RegisterTask(func(context.Context, *s.Invocation) error { return nil },
+		s.Every(50*time.Millisecond), s.WithID("racing")))
+
+	<-store.entered // the scheduler is writing the result of the task's first run
+
+	removed := make(chan error, 1)
+	go func() { removed <- sch.RemoveTask(context.Background(), "racing") }()
+	time.Sleep(100 * time.Millisecond)
+
+	close(store.release) // the blocked write now completes, possibly after the removal
+	assert.NoError(t, <-removed)
+	time.Sleep(100 * time.Millisecond)
+
+	_, found, err := store.Load(context.Background(), "racing")
+	assert.NoError(t, err)
+	assert.False(t, found, "the removed task's state was written back")
+	assert.NoError(t, sch.Stop(context.Background()))
+}

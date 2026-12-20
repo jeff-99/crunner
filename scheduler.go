@@ -570,6 +570,11 @@ type schedulingUnit struct {
 	task     Task
 	schedule Schedule
 
+	// storeMu makes "the task is still registered, so write its result" and "the task was removed, so delete its
+	// state" exclusive: otherwise a write that has passed the registration check could land after RemoveTask
+	// has deleted the state, and bring it back.
+	storeMu sync.Mutex
+
 	meta    *unitMeta
 	options schedulingOptions
 
@@ -1283,6 +1288,13 @@ func timeOrZero(t *time.Time) time.Time {
 // record passes the unit's state and the record of a run or skip to the store. A failure is logged and
 // the unit carries on from memory.
 func (s *Scheduler) record(su *schedulingUnit, run InvocationRecord) {
+	su.storeMu.Lock()
+	defer su.storeMu.Unlock()
+	if !s.isRegistered(su) {
+		s.trace("Result of a removed or replaced task is not saved", slog.String("task", su.ID()))
+		return
+	}
+
 	m := su.meta
 	state := TaskState{
 		TaskID:       su.ID(),
@@ -1693,9 +1705,10 @@ func (s *Scheduler) Task(id string) (TaskInfo, bool) {
 // store, using ctx for the deletion. An unknown ID returns an error wrapping ErrTaskNotFound. When the
 // deletion fails, the task is still removed and the returned error wraps the store's error.
 //
-// Removing a task discards its progress: to stop a process and resume later, call Stop instead. A run
-// of the task that finishes at the very moment of removal can still write its state back, which a later
-// registration of the same ID would then resume from.
+// Removing a task discards its progress: to stop a process and resume later, call Stop instead. Once
+// the task is unregistered nothing of it is written to the store any more: a run that is executing when the
+// task is removed still finishes and calls its callbacks, but its result is not saved, and a write that is
+// already in progress completes before the state is deleted.
 func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	taskValue, loaded := s.tasks.LoadAndDelete(id)
 	if !loaded {
@@ -1720,7 +1733,12 @@ func (s *Scheduler) RemoveTask(ctx context.Context, id string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.stateStore.Delete(ctx, id); err != nil {
+	// Holding the unit's store lock, a result that is being written finishes before the state is deleted, and
+	// one that has not started finds the task unregistered and is not written at all.
+	su.storeMu.Lock()
+	err := s.stateStore.Delete(ctx, id)
+	su.storeMu.Unlock()
+	if err != nil {
 		s.log(slog.LevelError, "Failed to delete task state", slog.Any("error", err), slog.String("task", id))
 		return fmt.Errorf("crunner: delete state of task %s: %w", id, err)
 	}

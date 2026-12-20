@@ -143,3 +143,33 @@ func TestDroppedRetryReachingARunLimitIsPersisted(t *testing.T) {
 		assert.NoError(t, again.Stop(context.Background()))
 	})
 }
+
+func TestRunFinishingDuringRemovalIsNotSaved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newCallsRecordingStore()
+		sch := start(t, s.WithStateStore(store))
+		var removed, succeeded int
+		var mu sync.Mutex
+		mustRegister(t, sch, func(ctx context.Context, inv *s.Invocation) error {
+			time.Sleep(5 * time.Second)
+			return nil
+		}, every(10*time.Second), s.WithID("leaving"),
+			s.WithRemovedCallback(func(context.Context) { mu.Lock(); removed++; mu.Unlock() }),
+			s.WithSuccessCallback(func(context.Context, s.InvocationInfo) { mu.Lock(); succeeded++; mu.Unlock() }))
+
+		time.Sleep(12 * time.Second) // the first run started at 10s and is executing until 15s
+		require.NoError(t, sch.RemoveTask(context.Background(), "leaving"))
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		assert.Empty(t, store.callsFor("leaving"), "nothing of the removed task reaches the store")
+		_, found, err := store.Load(context.Background(), "leaving")
+		assert.NoError(t, err)
+		assert.False(t, found)
+		mu.Lock()
+		assert.Equal(t, 1, removed, "the removed callback is called once")
+		assert.Equal(t, 1, succeeded, "the run still finishes and calls its success callback")
+		mu.Unlock()
+		assert.NoError(t, sch.Stop(context.Background()))
+	})
+}
