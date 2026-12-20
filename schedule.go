@@ -78,7 +78,12 @@ type CronSchedule struct {
 // such as @daily, or on a 6-field expression with seconds when WithSeconds is given. The expression is
 // evaluated in the time zone set with WithLocation, or in the one named by a CRON_TZ= or TZ= prefix in
 // the expression, or else in the local time zone. Every next run, including the first, is computed in
-// that time zone. A prefix combined with WithLocation is an error, as is an invalid expression.
+// that time zone. A prefix combined with WithLocation is an error, as is an invalid expression, a prefix
+// without a time zone or without an expression after it, and an expression that can never match a time,
+// such as 31 February.
+//
+// The expression is searched five years ahead, so a leap-day expression is accepted at any time except in
+// the years 2096 to 2099, since 2100 is not a leap year and no 29 February is then within five years.
 func Cron(spec string, opts ...CronOption) (CronSchedule, error) {
 	var cfg cronConfig
 	for _, opt := range opts {
@@ -90,6 +95,9 @@ func Cron(spec string, opts ...CronOption) (CronSchedule, error) {
 		location = time.Local
 	}
 	if prefixZone, ok := cronTimeZonePrefix(spec); ok {
+		if err := checkCronPrefix(spec, prefixZone); err != nil {
+			return CronSchedule{}, err
+		}
 		if cfg.locationSet {
 			return CronSchedule{}, fmt.Errorf("invalid cron spec: time zone prefix %q conflicts with WithLocation(%s)", prefixZone, location)
 		}
@@ -104,7 +112,23 @@ func Cron(spec string, opts ...CronOption) (CronSchedule, error) {
 	if err != nil {
 		return CronSchedule{}, err
 	}
+	if parsed.Next(time.Now().In(location)).IsZero() {
+		return CronSchedule{}, fmt.Errorf("invalid cron spec: %q never matches a time", spec)
+	}
 	return CronSchedule{Spec: spec, Location: location, Seconds: cfg.seconds, parsed: parsed}, nil
+}
+
+// checkCronPrefix rejects a time zone prefix that has no zone name or no expression after it. The parser
+// cannot handle such a spec: it looks for the space after the prefix and panics when there is none.
+func checkCronPrefix(spec, zone string) error {
+	if zone == "" {
+		return fmt.Errorf("invalid cron spec: %q has a time zone prefix without a time zone", spec)
+	}
+	_, expression, found := strings.Cut(strings.TrimSpace(spec), " ")
+	if !found || strings.TrimSpace(expression) == "" {
+		return fmt.Errorf("invalid cron spec: %q has a time zone prefix but no expression after it", spec)
+	}
+	return nil
 }
 
 // cronTimeZonePrefix returns the time zone named by a leading CRON_TZ= or TZ= in spec.
@@ -150,7 +174,11 @@ func (c CronSchedule) Next(ctx context.Context, schedulingStart time.Time, lastR
 		base = *lastRun
 	}
 
-	return c.parsed.Next(base.In(location)), nil
+	next := c.parsed.Next(base.In(location))
+	if next.IsZero() {
+		return time.Time{}, fmt.Errorf("cron schedule %q has no matching time after %s", c.Spec, base.Format(time.RFC3339))
+	}
+	return next, nil
 }
 
 func (c CronSchedule) validate() error {
