@@ -20,9 +20,9 @@ OpenSpec changes in `openspec/`.
 
 ## For the maintainer
 
-- [ ] Require the CI checks on `main` in the repository settings (Settings, Rules or Branches): `Lint and
+- [x] Require the CI checks on `main` in the repository settings (Settings, Rules or Branches): `Lint and
       dependencies`, `Tests (minimum Go)`, `Tests (latest Go)` and `Container-backed tests`
-- [ ] Enable private vulnerability reporting (Settings, Security), which `SECURITY.md` points to
+- [x] Enable private vulnerability reporting (Settings, Security), which `SECURITY.md` points to
 - [ ] Tag the first release (suggested `v0.1.0`) once the pull request that adds this checklist is merged, and
       move the "Unreleased" heading of `CHANGELOG.md` to that version
 - [ ] Delete the old merged `change/*` branches on the remote

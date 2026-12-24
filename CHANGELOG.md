@@ -3,7 +3,7 @@
 All notable changes are listed here. The project is pre-1.0: minor versions may contain breaking changes,
 and they are marked **BREAKING**. See [docs/migration.md](docs/migration.md) for how to update.
 
-## Unreleased
+## 0.1.0 - 2026-12-24
 
 First public release.
 
