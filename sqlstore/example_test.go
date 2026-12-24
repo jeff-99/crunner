@@ -10,11 +10,12 @@ import (
 
 	"github.com/jeff-99/crunner"
 	"github.com/jeff-99/crunner/sqlstore"
-	_ "modernc.org/sqlite"
 )
 
 // The host opens the database with its own driver and hands it to the store. The store creates its tables
 // the first time, so a restarted process finds the progress of its tasks.
+//
+// Import a driver that registers "sqlite", for example modernc.org/sqlite.
 func ExampleNewSQLiteStore() {
 	dir, _ := os.MkdirTemp("", "crunner-example")
 	defer os.RemoveAll(dir)
@@ -51,8 +52,4 @@ func ExampleNewSQLiteStore() {
 
 	run("first process:")
 	run("after restart:")
-
-	// Output:
-	// first process: runs so far: 0
-	// after restart: runs so far: 1
 }

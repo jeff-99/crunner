@@ -35,16 +35,20 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - name: go vet
-        run: go vet ./...
-      - name: go mod verify
-        run: go mod verify
-      - name: go mod tidy
-        run: go mod tidy -diff
+      # internal/dbtest and examples/sample are modules of their own, which ./... does not reach.
+      - name: go vet and module checks
+        run: |
+          for module in . internal/dbtest examples/sample; do
+            echo "::group::$module"
+            (cd "$module" && go vet ./... && go mod verify && go mod tidy -diff)
+            echo "::endgroup::"
+          done
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
+          for module in . internal/dbtest examples/sample; do
+            (cd "$module" && govulncheck ./...)
+          done
 
   test:
     name: Tests (${{ matrix.name }})
@@ -71,6 +75,9 @@ jobs:
       - name: Tests with the race detector
         # The five-day simulations run in the nightly job.
         run: go test -race -count=1 -skip /5_days ./...
+      - name: SQL store tests against SQLite
+        working-directory: internal/dbtest
+        run: go test -race -count=1 ./...
       - name: Tests run repeatedly
         run: go test -count=2 -skip /5_days .
 
@@ -87,7 +94,8 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Tests against SQLite, PostgreSQL and SQL Server
-        run: go test -race -count=1 ./sqlstore
+        working-directory: internal/dbtest
+        run: go test -race -count=1 ./...
 
   simulation:
     name: Full suite with the five-day simulations

@@ -1,4 +1,6 @@
-package sqlstore
+// Package dbtest runs sqlstore against real databases. It is a module of its own so that the drivers and
+// testcontainers stay out of the go.mod that users of crunner inherit.
+package dbtest
 
 import (
 	"context"
@@ -18,6 +20,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/mssql"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	_ "modernc.org/sqlite"
+
+	"github.com/jeff-99/crunner/sqlstore"
 )
 
 // Environment variables of the container-backed tests (PostgreSQL and SQL Server):
@@ -31,11 +35,11 @@ import (
 // a connection to a new empty database whose user may not create tables, or nil when that is not set up.
 type fixture struct {
 	name    string
-	dialect Dialect
+	dialect sqlstore.Dialect
 	open    func(t *testing.T) *sql.DB
 	limited func(t *testing.T) *sql.DB
 	// shortcut is the dialect's constructor shortcut.
-	shortcut func(ctx context.Context, db *sql.DB, opts ...Option) (*Store, error)
+	shortcut func(ctx context.Context, db *sql.DB, opts ...sqlstore.Option) (*sqlstore.Store, error)
 }
 
 var dbCounter atomic.Int64
@@ -47,8 +51,8 @@ func sqliteDSN(path, extra string) string {
 func sqliteFixture() fixture {
 	return fixture{
 		name:     "sqlite",
-		dialect:  SQLite,
-		shortcut: NewSQLiteStore,
+		dialect:  sqlstore.SQLite,
+		shortcut: sqlstore.NewSQLiteStore,
 		open: func(t *testing.T) *sql.DB {
 			path := filepath.Join(t.TempDir(), "state.db")
 			db, err := sql.Open("sqlite", sqliteDSN(path, ""))
@@ -182,8 +186,8 @@ func postgresFixture() fixture {
 	}
 	return fixture{
 		name:     "postgres",
-		dialect:  Postgres,
-		shortcut: NewPostgresStore,
+		dialect:  sqlstore.Postgres,
+		shortcut: sqlstore.NewPostgresStore,
 		open: func(t *testing.T) *sql.DB {
 			_, name, dsn := newDatabase(t)
 			db, err := sql.Open("pgx", withDatabase(t, dsn, name))
@@ -225,8 +229,8 @@ func postgresFixture() fixture {
 func sqlserverFixture() fixture {
 	return fixture{
 		name:     "sqlserver",
-		dialect:  SQLServer,
-		shortcut: NewSQLServerStore,
+		dialect:  sqlstore.SQLServer,
+		shortcut: sqlstore.NewSQLServerStore,
 		open: func(t *testing.T) *sql.DB {
 			dsn := msContainer.start(t, func(ctx context.Context) (string, func(), error) {
 				c, err := mssql.Run(ctx, "mcr.microsoft.com/mssql/server:2022-latest", mssql.WithAcceptEULA(), mssql.WithPassword("Str0ng!Passw0rd"))
@@ -264,6 +268,24 @@ func sqlserverFixture() fixture {
 
 func allFixtures() []fixture {
 	return []fixture{sqliteFixture(), postgresFixture(), sqlserverFixture()}
+}
+
+// placeholder and timeArg write the few statements the tests run themselves.
+func (f fixture) placeholder(n int) string {
+	switch f.name {
+	case "postgres":
+		return fmt.Sprintf("$%d", n)
+	case "sqlserver":
+		return fmt.Sprintf("@p%d", n)
+	}
+	return "?"
+}
+
+func (f fixture) timeArg(t time.Time) any {
+	if f.name == "sqlite" {
+		return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	}
+	return t.UTC()
 }
 
 // forEachDialect runs a test against every available database.
