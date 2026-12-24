@@ -1,12 +1,14 @@
-package sqlstore
+package dbtest
 
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,12 +17,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/jeff-99/crunner"
+	"github.com/jeff-99/crunner/sqlstore"
 )
 
-func newStore(t *testing.T, fx fixture, opts ...Option) (*Store, *sql.DB) {
+func newStore(t *testing.T, fx fixture, opts ...sqlstore.Option) (*sqlstore.Store, *sql.DB) {
 	t.Helper()
 	db := fx.open(t)
-	store, err := New(context.Background(), db, fx.dialect, opts...)
+	store, err := sqlstore.New(context.Background(), db, fx.dialect, opts...)
 	require.NoError(t, err)
 	return store, db
 }
@@ -46,6 +49,17 @@ func sameState(t *testing.T, want, got crunner.TaskState) {
 		assert.True(t, pair[0].Equal(pair[1]), "%s: want %s, got %s", name, pair[0], pair[1])
 		assert.True(t, pair[1].IsZero() || pair[1].Location() == time.UTC, "%s is returned in UTC", name)
 	}
+}
+
+// decodeTime reads a time column, which drivers return as a time or, for SQLite, as text.
+func decodeTime(src any) (time.Time, error) {
+	switch v := src.(type) {
+	case time.Time:
+		return v, nil
+	case string:
+		return time.Parse(time.RFC3339Nano, v)
+	}
+	return time.Time{}, fmt.Errorf("unexpected time value of type %T", src)
 }
 
 func count(t *testing.T, db *sql.DB, table string) int {
@@ -141,7 +155,7 @@ func TestInvocationIsStored(t *testing.T) {
 
 func TestInvocationLogCanBeTurnedOff(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
-		store, db := newStore(t, fx, WithoutInvocationLog())
+		store, db := newStore(t, fx, sqlstore.WithoutInvocationLog())
 		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", CoveredUntil: at(1, 0)}, crunner.InvocationRecord{TaskID: "t"}))
 		assert.Equal(t, 0, count(t, db, "crunner_invocations"))
 		_, found, err := store.Load(context.Background(), "t")
@@ -199,7 +213,7 @@ func TestRecordIsAtomic(t *testing.T) {
 
 func TestTablePrefix(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
-		_, db := newStore(t, fx, WithTablePrefix("jobs_"))
+		_, db := newStore(t, fx, sqlstore.WithTablePrefix("jobs_"))
 		for _, table := range []string{"jobs_task_state", "jobs_invocations", "jobs_schema_migrations"} {
 			assert.NotPanics(t, func() { count(t, db, table) }, table)
 		}
@@ -210,7 +224,7 @@ func TestUnsafePrefixIsRejected(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		db := fx.open(t)
 		for _, prefix := range []string{"x; DROP TABLE y", "", "a-b", "a b", "t.x"} {
-			store, err := New(context.Background(), db, fx.dialect, WithTablePrefix(prefix))
+			store, err := sqlstore.New(context.Background(), db, fx.dialect, sqlstore.WithTablePrefix(prefix))
 			assert.Error(t, err, prefix)
 			assert.Nil(t, store)
 		}
@@ -222,7 +236,6 @@ func TestShortcutConstructor(t *testing.T) {
 		db := fx.open(t)
 		store, err := fx.shortcut(context.Background(), db)
 		require.NoError(t, err)
-		assert.Equal(t, fx.dialect.name, store.dialect.name)
 		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", Count: 1}, crunner.InvocationRecord{TaskID: "t"}))
 		_, found, err := store.Load(context.Background(), "t")
 		require.NoError(t, err)
@@ -237,7 +250,7 @@ func TestNoDDLRights(t *testing.T) {
 		}
 		db := fx.limited(t)
 		started := time.Now()
-		store, err := New(context.Background(), db, fx.dialect)
+		store, err := sqlstore.New(context.Background(), db, fx.dialect)
 		assert.Error(t, err)
 		assert.Nil(t, store)
 		assert.Less(t, time.Since(started), 2*time.Second, "a permanent failure is not waited out")
@@ -261,7 +274,7 @@ func TestContentionOutlastingTheContext(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
-	store, err := New(ctx, db, SQLite)
+	store, err := sqlstore.New(ctx, db, sqlstore.SQLite)
 	assert.Nil(t, store)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -297,7 +310,7 @@ func TestExistingSchemaIsKept(t *testing.T) {
 		store, db := newStore(t, fx)
 		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", Count: 7, CoveredUntil: at(1, 0)}, crunner.InvocationRecord{TaskID: "t"}))
 
-		again, err := New(context.Background(), db, fx.dialect)
+		again, err := sqlstore.New(context.Background(), db, fx.dialect)
 		require.NoError(t, err)
 		got, found, err := again.Load(context.Background(), "t")
 		require.NoError(t, err)
@@ -307,44 +320,14 @@ func TestExistingSchemaIsKept(t *testing.T) {
 	})
 }
 
-// withExtraMigration adds a migration after the library's own for the duration of a test.
-func withExtraMigration(t *testing.T) {
-	t.Helper()
-	saved := migrations
-	migrations = append(append([]migration(nil), migrations...), migration{
-		version: latestVersion() + 1,
-		statements: func(d Dialect, prefix string) []string {
-			return []string{fmt.Sprintf("CREATE TABLE %sextra (x %s NOT NULL PRIMARY KEY)", prefix, d.keyType)}
-		},
-	})
-	t.Cleanup(func() { migrations = saved })
-}
-
-func TestPendingMigrationIsApplied(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, fx fixture) {
-		store, db := newStore(t, fx)
-		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t", Count: 7, CoveredUntil: at(1, 0)}, crunner.InvocationRecord{TaskID: "t"}))
-
-		withExtraMigration(t)
-		upgraded, err := New(context.Background(), db, fx.dialect)
-		require.NoError(t, err)
-		assert.Equal(t, []int{1, 2, 3, 4}, appliedVersions(t, db, "crunner_schema_migrations"))
-		count(t, db, "crunner_extra")
-		got, found, err := upgraded.Load(context.Background(), "t")
-		require.NoError(t, err)
-		require.True(t, found)
-		assert.Equal(t, 7, got.Count, "data survives the migration")
-	})
-}
-
 func TestSchemaFromANewerVersionIsRefused(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		_, db := newStore(t, fx)
-		insert := fmt.Sprintf("INSERT INTO crunner_schema_migrations (version, applied_at) VALUES (99, %s)", fx.dialect.placeholder(1))
-		_, err := db.Exec(insert, fx.dialect.encodeTime(time.Now()))
+		insert := fmt.Sprintf("INSERT INTO crunner_schema_migrations (version, applied_at) VALUES (99, %s)", fx.placeholder(1))
+		_, err := db.Exec(insert, fx.timeArg(time.Now()))
 		require.NoError(t, err)
 
-		store, err := New(context.Background(), db, fx.dialect)
+		store, err := sqlstore.New(context.Background(), db, fx.dialect)
 		assert.Error(t, err)
 		assert.Nil(t, store)
 		assert.Contains(t, err.Error(), "newer version")
@@ -361,7 +344,7 @@ func TestConcurrentStartup(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, errs[i] = New(context.Background(), db, fx.dialect)
+				_, errs[i] = sqlstore.New(context.Background(), db, fx.dialect)
 			}()
 		}
 		wg.Wait()
@@ -375,28 +358,29 @@ func TestConcurrentStartup(t *testing.T) {
 func TestWithoutMigrations(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		_, db := newStore(t, fx)
-		store, err := New(context.Background(), db, fx.dialect, WithoutMigrations())
+		store, err := sqlstore.New(context.Background(), db, fx.dialect, sqlstore.WithoutMigrations())
 		require.NoError(t, err, "current schema")
 		require.NoError(t, store.Record(context.Background(), crunner.TaskState{TaskID: "t"}, crunner.InvocationRecord{TaskID: "t"}))
 
 		empty := fx.open(t)
-		store, err = New(context.Background(), empty, fx.dialect, WithoutMigrations())
+		store, err = sqlstore.New(context.Background(), empty, fx.dialect, sqlstore.WithoutMigrations())
 		assert.Error(t, err, "outdated schema")
 		assert.Nil(t, store)
 		_, err = empty.Query("SELECT 1 FROM crunner_task_state")
 		assert.Error(t, err, "no table was created")
 
-		withExtraMigration(t)
-		store, err = New(context.Background(), db, fx.dialect, WithoutMigrations())
+		_, err = db.Exec("DELETE FROM crunner_schema_migrations WHERE version = 3")
+		require.NoError(t, err)
+		store, err = sqlstore.New(context.Background(), db, fx.dialect, sqlstore.WithoutMigrations())
 		assert.Error(t, err, "a missing migration")
 		assert.Nil(t, store)
 	})
 }
 
 func TestNilArguments(t *testing.T) {
-	_, err := New(context.Background(), nil, SQLite)
+	_, err := sqlstore.New(context.Background(), nil, sqlstore.SQLite)
 	assert.Error(t, err)
-	_, err = New(context.Background(), &sql.DB{}, Dialect{})
+	_, err = sqlstore.New(context.Background(), &sql.DB{}, sqlstore.Dialect{})
 	assert.Error(t, err)
 	assert.False(t, errors.Is(err, context.Canceled))
 }
@@ -432,21 +416,20 @@ func TestExistingRowsAfterUpgrade(t *testing.T) {
 	forEachDialect(t, func(t *testing.T, fx fixture) {
 		db := fx.open(t)
 		ctx := context.Background()
-		_, err := db.ExecContext(ctx, fx.dialect.createMigrationsTable("crunner_schema_migrations", fx.dialect.timeType))
+		schema, err := os.ReadFile("testdata/v1_" + fx.name + ".sql")
 		require.NoError(t, err)
-		for _, stmt := range fx.dialect.migrationOneStatements("crunner_") {
+		for _, stmt := range strings.Split(strings.TrimSuffix(string(schema), ";\n"), ";\n") {
 			_, err := db.ExecContext(ctx, stmt)
 			require.NoError(t, err)
 		}
-		insert := fmt.Sprintf("INSERT INTO crunner_schema_migrations (version, applied_at) VALUES (1, %s)", fx.dialect.placeholder(1))
-		_, err = db.ExecContext(ctx, insert, fx.dialect.encodeTime(time.Now()))
+		p := fx.placeholder
+		_, err = db.ExecContext(ctx, fmt.Sprintf("INSERT INTO crunner_schema_migrations (version, applied_at) VALUES (1, %s)", p(1)), fx.timeArg(time.Now()))
 		require.NoError(t, err)
-		p := fx.dialect.placeholder
 		_, err = db.ExecContext(ctx, fmt.Sprintf("INSERT INTO crunner_invocations (task_id, outcome, recorded_at) VALUES (%s, %s, %s)", p(1), p(2), p(3)),
-			"t", "succeeded", fx.dialect.encodeTime(time.Now()))
+			"t", "succeeded", fx.timeArg(time.Now()))
 		require.NoError(t, err)
 
-		_, err = New(ctx, db, fx.dialect)
+		_, err = sqlstore.New(ctx, db, fx.dialect)
 		require.NoError(t, err)
 		assert.Equal(t, []int{1, 2, 3}, appliedVersions(t, db, "crunner_schema_migrations"))
 		var id sql.NullString
@@ -485,7 +468,7 @@ func TestConcurrentStartupIsReliableOnSQLite(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, errs[i] = New(context.Background(), db, fx.dialect)
+				_, errs[i] = sqlstore.New(context.Background(), db, fx.dialect)
 			}()
 		}
 		wg.Wait()

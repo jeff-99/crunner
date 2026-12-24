@@ -34,7 +34,11 @@ on time use `testing/synctest`, so they run on a fake clock and take no real tim
 go vet ./...
 go test -race -skip /5_days ./...          # the usual run
 go test -race ./...                        # also the five-day simulations (a couple of minutes)
+(cd internal/dbtest && go test -race ./...) # the SQL store against real databases
 ```
+
+`internal/dbtest` and `examples/sample` are separate modules, so that database drivers and testcontainers do
+not end up in the `go.mod` that users inherit. `./...` in the root does not include them.
 
 The tests of the SQL store run against SQLite, PostgreSQL and SQL Server. The last two use containers
 through testcontainers, so they need Docker:

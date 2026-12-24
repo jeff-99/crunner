@@ -1,4 +1,4 @@
-package sqlstore
+package dbtest
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/jeff-99/crunner"
+	"github.com/jeff-99/crunner/sqlstore"
 )
 
 // A backfill is cut off in the middle of its fourth window; a new scheduler on the same database resumes there.
@@ -22,7 +23,7 @@ func TestSchedulerResumesFromTheDatabase(t *testing.T) {
 		options := []crunner.SchedulingOption{crunner.WithID("import"), crunner.WithBackfill(), crunner.WithNotBefore(notBefore),
 			crunner.WithTags(map[string]string{"tenant_id": "t1"})}
 
-		store, err := New(ctx, db, fx.dialect)
+		store, err := sqlstore.New(ctx, db, fx.dialect)
 		require.NoError(t, err)
 		first := crunner.New(crunner.WithStateStore(store))
 		require.NoError(t, first.Start(ctx))
@@ -51,7 +52,7 @@ func TestSchedulerResumesFromTheDatabase(t *testing.T) {
 		assert.Equal(t, []int{0, 1, 2}, firstWindows)
 		mu.Unlock()
 
-		restarted, err := New(ctx, db, fx.dialect)
+		restarted, err := sqlstore.New(ctx, db, fx.dialect)
 		require.NoError(t, err)
 		second := crunner.New(crunner.WithStateStore(restarted))
 		require.NoError(t, second.Start(ctx))
